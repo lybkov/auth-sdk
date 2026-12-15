@@ -259,11 +259,7 @@ def test_m61_crash_during_real_refresh_test01() -> None:
         store.close()
 
 
-@pytest.mark.integration
-def test_m61_drf_adapter_with_real_auth_m4_1_test04() -> None:
-    if not (REAL_AUTH_ISSUER and REAL_ACCESS_TOKEN):
-        pytest.skip("Real Auth DRF env not configured")
-
+def _ensure_django_for_real_auth() -> None:
     import django
     from django.conf import settings as dj_settings
 
@@ -278,21 +274,29 @@ def test_m61_drf_adapter_with_real_auth_m4_1_test04() -> None:
             DATABASES={
                 "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
             },
-            LYBKOV_AUTH={
-                "ISSUER": REAL_AUTH_ISSUER,
-                "APPLICATION_SLUG": "m61-drf-real",
-                "APPLICATION_NAME": "M61 DRF Real",
-                "APPLICATION_URL": "http://127.0.0.1:18000",
-                "CLIENT_ID": REAL_CLIENT_ID,
-                "CLIENT_SECRET": REAL_CLIENT_SECRET,
-                "REDIRECT_URI": "http://127.0.0.1:18000/callback",
-                "VERIFY_TLS": False,
-                "COOKIE_SECURE": False,
-                "ALLOW_PRIVATE_NETWORK": True,
-                "DIAGNOSTICS_ENABLED": False,
-            },
         )
         django.setup()
+    dj_settings.LYBKOV_AUTH = {
+        "ISSUER": REAL_AUTH_ISSUER,
+        "APPLICATION_SLUG": "m61-drf-real",
+        "APPLICATION_NAME": "M61 DRF Real",
+        "APPLICATION_URL": "http://127.0.0.1:18000",
+        "CLIENT_ID": REAL_CLIENT_ID,
+        "CLIENT_SECRET": REAL_CLIENT_SECRET,
+        "REDIRECT_URI": "http://127.0.0.1:18000/callback",
+        "VERIFY_TLS": False,
+        "COOKIE_SECURE": False,
+        "ALLOW_PRIVATE_NETWORK": True,
+        "DIAGNOSTICS_ENABLED": False,
+    }
+
+
+@pytest.mark.integration
+def test_m61_drf_adapter_with_real_auth_m4_1_test04() -> None:
+    if not (REAL_AUTH_ISSUER and REAL_ACCESS_TOKEN):
+        pytest.skip("Real Auth DRF env not configured")
+
+    _ensure_django_for_real_auth()
 
     from rest_framework.decorators import api_view, authentication_classes, permission_classes
     from rest_framework.response import Response
@@ -341,32 +345,10 @@ def test_m62_django_and_registration_intent_real_auth() -> None:
     if not (REAL_AUTH_ISSUER and REAL_ACCESS_TOKEN):
         pytest.skip("Real Auth Django/Registration env not configured")
 
-    import django
-    from django.conf import settings as dj_settings
     from django.http import JsonResponse
     from django.test import RequestFactory
 
-    if not dj_settings.configured:
-        dj_settings.configure(
-            SECRET_KEY="m62-django-test-secret",
-            INSTALLED_APPS=["django.contrib.auth", "django.contrib.contenttypes"],
-            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
-        )
-        django.setup()
-
-    dj_settings.LYBKOV_AUTH = {
-        "ISSUER": REAL_AUTH_ISSUER,
-        "APPLICATION_SLUG": "m62-dj-real",
-        "APPLICATION_NAME": "M62 Django Real",
-        "APPLICATION_URL": "http://127.0.0.1:18000",
-        "CLIENT_ID": REAL_CLIENT_ID,
-        "CLIENT_SECRET": REAL_CLIENT_SECRET,
-        "REDIRECT_URI": "http://127.0.0.1:18000/callback",
-        "VERIFY_TLS": False,
-        "COOKIE_SECURE": False,
-        "ALLOW_PRIVATE_NETWORK": True,
-        "DIAGNOSTICS_ENABLED": False,
-    }
+    _ensure_django_for_real_auth()
 
     from lybkov_auth.adapters.django import AuthMiddleware, auth_required, permission_required
 

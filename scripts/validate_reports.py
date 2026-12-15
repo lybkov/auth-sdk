@@ -114,7 +114,9 @@ def validate_test_matrix(
             raise ValueError(
                 f"{matrix_path.name} ({row_id}): evidence mismatch ({evidence} for integration)"
             )
-        if status == "PASS" and junit_status != "PASS":
+        if status != "PASS":
+            raise ValueError(f"{matrix_path.name} ({row_id}): status is {status!r}, not PASS")
+        if junit_status != "PASS":
             raise ValueError(
                 f"{matrix_path.name} ({row_id}): fake PASS; JUnit status is {junit_status}"
             )
@@ -141,7 +143,11 @@ def validate_acceptance_matrix(
     seen: list[str] = []
     for row in rows:
         cols = [c.strip().strip("`") for c in row.split("|")[1:-1]]
-        rid, crit, _ev, verdict = cols[0], cols[1], cols[2], cols[-1]
+        if len(cols) < 4:
+            raise ValueError(f"{matrix_path.name}: expected >=4 columns, got {len(cols)}")
+        rid, crit, ev, verdict = cols[0], cols[1], cols[2], cols[-1]
+        if not ev:
+            raise ValueError(f"{matrix_path.name} ({rid}): empty evidence field")
         if _PLACEHOLDER_RE.search(crit):
             raise ValueError(f"{matrix_path.name} ({rid}): placeholder acceptance criterion")
         if rid in expected_registry and crit != expected_registry[rid]:

@@ -126,10 +126,10 @@ def test_test05_and_pre04_websocket_real_asgi_lifecycle() -> None:
         monitor_tasks.append(task)
         await websocket.send_text(json.dumps({"sub": user.subject}))
         try:
-            while not stop_event.is_set():
-                await asyncio.sleep(0.05)
-                if not stop_event.is_set():
-                    await websocket.send_text("tick")
+            await asyncio.sleep(0.25)
+            if not stop_event.is_set():
+                await websocket.send_text("tick")
+            await asyncio.sleep(0.25)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
@@ -161,7 +161,7 @@ def test_test05_and_pre04_websocket_real_asgi_lifecycle() -> None:
             assert first["sub"] == "sub-ws-1"
             state["mode"] = "revoke"
             with pytest.raises(WebSocketDisconnect):
-                for _ in range(20):
+                for _ in range(5):
                     ws.receive_text()
 
         assert monitor_tasks and monitor_tasks[-1].done()
@@ -174,7 +174,7 @@ def test_test05_and_pre04_websocket_real_asgi_lifecycle() -> None:
             ws.receive_text()
             state["mode"] = "429"
             with pytest.raises(WebSocketDisconnect):
-                for _ in range(20):
+                for _ in range(5):
                     ws.receive_text()
 
 

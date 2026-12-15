@@ -44,6 +44,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -59,13 +61,13 @@ jobs:
           uv pip check
 
       - name: Run Ruff
-        run: uv run --frozen ruff check src tests examples
+        run: uv run --no-sync ruff check src tests examples
 
       - name: Run mypy strict
-        run: uv run --frozen mypy --strict src/lybkov_auth
+        run: uv run --no-sync mypy --strict src/lybkov_auth
 
       - name: Run unit and M6 adapter/storage tests
-        run: uv run --frozen pytest tests/unit -ra
+        run: uv run --no-sync pytest tests/unit -ra
 
       - name: Run Redis & PostgreSQL integration tests (and real Auth M4.1 if AUTH_REPO_TOKEN is set)
         env:
@@ -79,11 +81,11 @@ jobs:
           else
             echo "Note: AUTH_REPO_TOKEN secret is not configured in repository settings; running Redis/PostgreSQL integration suite."
           fi
-          uv run --frozen pytest tests/integration -ra
+          uv run --no-sync pytest tests/integration -ra
 
       - name: Build wheel and sdist
         if: matrix.python-version == '3.11'
-        run: uv run --frozen python -m build
+        run: uv run --no-sync python -m build
 
       - name: Verify clean Core and extras installation
         if: matrix.python-version == '3.11'
@@ -94,7 +96,7 @@ jobs:
           uv venv /tmp/verify-sdist
           uv pip install --python /tmp/verify-sdist/bin/python dist/lybkov_auth-*.tar.gz
           /tmp/verify-sdist/bin/python -c "import lybkov_auth; print('SDIST OK', lybkov_auth.__version__)"
-          SDK_VER=$(uv run --frozen python -c 'import lybkov_auth; print(lybkov_auth.__version__)')
+          SDK_VER=$(uv run --no-sync python -c 'import lybkov_auth; print(lybkov_auth.__version__)')
           for extra in fastapi django drf redis postgresql sqlalchemy all; do
             uv venv "/tmp/verify-${extra}"
             uv pip install --python "/tmp/verify-${extra}/bin/python" "dist/lybkov_auth-${SDK_VER}-py3-none-any.whl[${extra}]"
@@ -106,6 +108,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Run Gitleaks
         uses: gitleaks/gitleaks-action@v2
         env:
