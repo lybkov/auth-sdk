@@ -334,3 +334,85 @@ def test_m61_drf_adapter_with_real_auth_m4_1_test04() -> None:
     req_forb = factory.get("/api/admin", HTTP_AUTHORIZATION=f"Bearer {REAL_ACCESS_TOKEN}")
     resp_forb = admin_view(req_forb)
     assert resp_forb.status_code == 403
+
+
+@pytest.mark.integration
+def test_m62_django_and_registration_intent_real_auth() -> None:
+    if not (REAL_AUTH_ISSUER and REAL_ACCESS_TOKEN):
+        pytest.skip("Real Auth Django/Registration env not configured")
+
+    import django
+    from django.conf import settings as dj_settings
+    from django.http import JsonResponse
+    from django.test import RequestFactory
+
+    if not dj_settings.configured:
+        dj_settings.configure(
+            SECRET_KEY="m62-django-test-secret",
+            INSTALLED_APPS=["django.contrib.auth", "django.contrib.contenttypes"],
+            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        )
+        django.setup()
+
+    dj_settings.LYBKOV_AUTH = {
+        "ISSUER": REAL_AUTH_ISSUER,
+        "APPLICATION_SLUG": "m62-dj-real",
+        "APPLICATION_NAME": "M62 Django Real",
+        "APPLICATION_URL": "http://127.0.0.1:18000",
+        "CLIENT_ID": REAL_CLIENT_ID,
+        "CLIENT_SECRET": REAL_CLIENT_SECRET,
+        "REDIRECT_URI": "http://127.0.0.1:18000/callback",
+        "VERIFY_TLS": False,
+        "COOKIE_SECURE": False,
+        "ALLOW_PRIVATE_NETWORK": True,
+        "DIAGNOSTICS_ENABLED": False,
+    }
+
+    from lybkov_auth.adapters.django import AuthMiddleware, auth_required, permission_required
+
+    @auth_required
+    def me_view(request):
+        return JsonResponse({"sub": request.auth_user.subject})
+
+    @permission_required("admin.write")
+    def admin_view(request):
+        return JsonResponse({"ok": True})
+
+    mw_me = AuthMiddleware(me_view)
+    mw_admin = AuthMiddleware(admin_view)
+    rf = RequestFactory()
+
+    # 1. Valid real Auth M4.1 token -> 200
+    r_ok = rf.get("/me", HTTP_AUTHORIZATION=f"Bearer {REAL_ACCESS_TOKEN}")
+    r_ok.session = {}  # type: ignore[attr-defined]
+    resp_ok = mw_me(r_ok)
+    assert resp_ok.status_code == 200
+
+    # 2. Invalid token -> 401
+    r_bad = rf.get("/me", HTTP_AUTHORIZATION="Bearer invalid-dj-tok")
+    r_bad.session = {}  # type: ignore[attr-defined]
+    assert mw_me(r_bad).status_code == 401
+
+    # 3. Missing permission -> 403
+    r_forb = rf.get("/admin", HTTP_AUTHORIZATION=f"Bearer {REAL_ACCESS_TOKEN}")
+    r_forb.session = {}  # type: ignore[attr-defined]
+    assert mw_admin(r_forb).status_code == 403
+
+    # 4. Real Browser Connect Intent registration against Auth M4.1
+    reg_cfg = AuthConfig(
+        issuer=REAL_AUTH_ISSUER,
+        application_slug=f"m62-intent-{uuid4().hex[:8]}",
+        application_name="M62 Intent App",
+        application_url="http://127.0.0.1:18000",
+        redirect_uri="http://127.0.0.1:18000/callback",
+        verify_tls=False,
+        cookie_secure=False,
+        allow_private_network=True,
+        diagnostics_enabled=False,
+    )
+    with AuthClient(reg_cfg) as reg_client:
+        intent = reg_client.registration.prepare_connect_intent(
+            verification_method="admin_manual"
+        )
+        assert intent.intent_id
+        assert intent.authorize_url.startswith(REAL_AUTH_ISSUER)

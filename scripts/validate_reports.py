@@ -1,19 +1,22 @@
-"""Strict evidence validator for M5/M5.1/M6/M6.1 test and acceptance matrices."""
+"""Strict evidence validator for M5/M5.1/M6/M6.1/M6.2 matrices and non-pytest artifacts."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-_PLACEHOLDER_RE = re.compile(r"(?:\bTBD\b|\bTODO\b|adapter scenario [A-Z]+\d+|Criterion \d{2})")
+_PLACEHOLDER_RE = re.compile(
+    r"(?:\bTBD\b|\bTODO\b|adapter scenario [A-Z]+\d+|Критерий приёмки (?:M|A|AC))"
+)
 
 
-def load_junit_results(junit_paths: list[Path]) -> dict[str, str]:
-    """Return mapping nodeid ('file::test_name' or 'classname.name') -> 'PASS'|'FAIL'|'SKIP'."""
-    results: dict[str, str] = {}
+def load_junit_results(junit_paths: list[Path]) -> dict[str, tuple[str, str]]:
+    """Return mapping nodeid -> ('PASS'|'FAIL'|'SKIP', source_xml_name)."""
+    results: dict[str, tuple[str, str]] = {}
     for path in junit_paths:
         if not path.is_file():
             raise ValueError(f"Missing JUnit XML: {path}")
@@ -27,22 +30,21 @@ def load_junit_results(junit_paths: list[Path]) -> dict[str, str]:
                 status = "SKIP"
             else:
                 status = "PASS"
-            # Support matching by classname.name and file::name
             full_dot = f"{classname}.{name}" if classname else name
-            results[full_dot] = status
+            results[full_dot] = (status, path.name)
             if classname:
                 file_part = classname.replace(".", "/") + ".py"
-                results[f"{file_part}::{name}"] = status
+                results[f"{file_part}::{name}"] = (status, path.name)
     return results
 
 
 def validate_test_matrix(
     matrix_path: Path,
     *,
-    expected_ids: list[str],
+    expected_registry: dict[str, str],
     repo_root: Path,
     reports_root: Path,
-    junit_results: dict[str, str],
+    junit_results: dict[str, tuple[str, str]],
     expected_commit: str,
 ) -> list[str]:
     if not matrix_path.is_file():
@@ -57,7 +59,7 @@ def validate_test_matrix(
     for row in rows:
         cols = [c.strip().strip("`") for c in row.split("|")[1:-1]]
         if len(cols) < 11:
-            raise ValueError(f"{matrix_path.name}: expected >=11 columns, got {len(cols)}: {row}")
+            raise ValueError(f"{matrix_path.name}: expected >=11 columns, got {len(cols)}")
         (
             row_id,
             req,
@@ -73,7 +75,14 @@ def validate_test_matrix(
         ) = cols[:11]
 
         if _PLACEHOLDER_RE.search(req):
-            raise ValueError(f"{matrix_path.name}: placeholder text in requirement for {row_id}")
+            raise ValueError(f"{matrix_path.name} ({row_id}): placeholder text in requirement")
+        if row_id not in expected_registry:
+            raise ValueError(f"{matrix_path.name}: unexpected ID {row_id!r}")
+        if req != expected_registry[row_id]:
+            raise ValueError(
+                f"{matrix_path.name} ({row_id}): wrong requirement name "
+                f"{req!r} != {expected_registry[row_id]!r}"
+            )
         seen_ids.append(row_id)
 
         if not (repo_root / test_file).is_file():
@@ -96,7 +105,15 @@ def validate_test_matrix(
             raise ValueError(
                 f"{matrix_path.name} ({row_id}): test node ID not found in JUnit XML: {node_id}"
             )
-        junit_status = junit_results[node_id]
+        junit_status, xml_source = junit_results[node_id]
+        if xml_source == "unit.xml" and "integration" in ev_path.name:
+            raise ValueError(
+                f"{matrix_path.name} ({row_id}): evidence mismatch ({evidence} for unit test)"
+            )
+        if xml_source == "integration.xml" and "unit" in ev_path.name:
+            raise ValueError(
+                f"{matrix_path.name} ({row_id}): evidence mismatch ({evidence} for integration)"
+            )
         if status == "PASS" and junit_status != "PASS":
             raise ValueError(
                 f"{matrix_path.name} ({row_id}): fake PASS; JUnit status is {junit_status}"
@@ -104,14 +121,15 @@ def validate_test_matrix(
 
     if len(seen_ids) != len(set(seen_ids)):
         raise ValueError(f"{matrix_path.name}: duplicate IDs found")
-    if set(seen_ids) != set(expected_ids):
-        missing = sorted(set(expected_ids) - set(seen_ids))
-        extra = sorted(set(seen_ids) - set(expected_ids))
-        raise ValueError(f"{matrix_path.name}: ID mismatch missing={missing} extra={extra}")
+    if set(seen_ids) != set(expected_registry):
+        missing = sorted(set(expected_registry) - set(seen_ids))
+        raise ValueError(f"{matrix_path.name}: missing IDs {missing}")
     return seen_ids
 
 
-def validate_acceptance_matrix(matrix_path: Path, *, expected_count: int) -> list[str]:
+def validate_acceptance_matrix(
+    matrix_path: Path, *, expected_registry: dict[str, str]
+) -> list[str]:
     if not matrix_path.is_file():
         raise ValueError(f"Missing acceptance matrix: {matrix_path}")
     lines = matrix_path.read_text(encoding="utf-8").splitlines()
@@ -120,23 +138,54 @@ def validate_acceptance_matrix(matrix_path: Path, *, expected_count: int) -> lis
         for ln in lines
         if ln.startswith("| ") and not ln.startswith("| ID ") and not ln.startswith("|---")
     ]
-    ids = [r.split("|")[1].strip().strip("`") for r in rows]
-    verdicts = [r.split("|")[-2].strip().strip("`") for r in rows]
-    if len(rows) != expected_count or len(set(ids)) != expected_count:
+    seen: list[str] = []
+    for row in rows:
+        cols = [c.strip().strip("`") for c in row.split("|")[1:-1]]
+        rid, crit, _ev, verdict = cols[0], cols[1], cols[2], cols[-1]
+        if _PLACEHOLDER_RE.search(crit):
+            raise ValueError(f"{matrix_path.name} ({rid}): placeholder acceptance criterion")
+        if rid in expected_registry and crit != expected_registry[rid]:
+            raise ValueError(
+                f"{matrix_path.name} ({rid}): criterion text mismatch {crit!r}"
+            )
+        if verdict != "PASS":
+            raise ValueError(f"{matrix_path.name} ({rid}): verdict is {verdict!r}, not PASS")
+        seen.append(rid)
+    if len(seen) != len(expected_registry) or set(seen) != set(expected_registry):
+        raise ValueError(f"{matrix_path.name}: IDs mismatch vs expected {len(expected_registry)}")
+    return seen
+
+
+def validate_non_pytest_evidence(reports_root: Path, *, expected_commit: str) -> None:
+    gitleaks_log = reports_root / "LOGS" / "gitleaks" / "gitleaks.log"
+    if not gitleaks_log.is_file():
+        raise ValueError("Missing official gitleaks log: LOGS/gitleaks/gitleaks.log")
+    gl_text = gitleaks_log.read_text(encoding="utf-8", errors="replace")
+    if "no leaks found" not in gl_text or "command not found" in gl_text:
+        raise ValueError("Gitleaks log does not confirm a clean official gitleaks run")
+
+    ci_json = reports_root / "LOGS" / "ci" / "github_actions_run.json"
+    if not ci_json.is_file():
+        raise ValueError("Missing GitHub Actions evidence: LOGS/ci/github_actions_run.json")
+    ci_data = json.loads(ci_json.read_text(encoding="utf-8"))
+    if ci_data.get("head_sha") != expected_commit:
         raise ValueError(
-            f"{matrix_path.name}: expected {expected_count} unique rows, got {len(rows)}"
+            f"CI run commit {ci_data.get('head_sha')!r} != expected {expected_commit!r}"
         )
-    if not all(v == "PASS" for v in verdicts):
-        raise ValueError(f"{matrix_path.name}: not all verdicts are PASS")
-    return ids
+    if ci_data.get("conclusion") != "success":
+        raise ValueError(f"CI run is not successful: {ci_data.get('conclusion')!r}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--reports-dir", type=Path, default=Path("REPORTS"))
+    parser.add_argument("--registry", type=Path, default=None)
     parser.add_argument("--commit", required=True)
     args = parser.parse_args()
+
+    reg_path = args.registry or (args.repo_root / "scripts" / "requirements_registry.json")
+    registry = json.loads(reg_path.read_text(encoding="utf-8"))
 
     junit = load_junit_results(
         [
@@ -144,55 +193,32 @@ def main() -> int:
             args.reports_dir / "LOGS" / "junit" / "integration.xml",
         ]
     )
-    validate_test_matrix(
-        args.reports_dir / "M5_TEST_MATRIX.md",
-        expected_ids=[f"T{n:02d}" for n in range(1, 66)],
-        repo_root=args.repo_root,
-        reports_root=args.reports_dir,
-        junit_results=junit,
-        expected_commit=args.commit,
-    )
-    validate_test_matrix(
-        args.reports_dir / "M5_1_REGRESSION_MATRIX.md",
-        expected_ids=[f"R{n:02d}" for n in range(1, 39)],
-        repo_root=args.repo_root,
-        reports_root=args.reports_dir,
-        junit_results=junit,
-        expected_commit=args.commit,
-    )
-    m6_ids = (
-        [f"F{n:02d}" for n in range(1, 21)]
-        + [f"D{n:02d}" for n in range(1, 21)]
-        + [f"DR{n:02d}" for n in range(1, 16)]
-        + [f"S{n:02d}" for n in range(1, 21)]
-        + [f"B{n:02d}" for n in range(1, 11)]
-        + [f"I{n:02d}" for n in range(1, 6)]
-    )
-    validate_test_matrix(
-        args.reports_dir / "M6_TEST_MATRIX.md",
-        expected_ids=m6_ids,
-        repo_root=args.repo_root,
-        reports_root=args.reports_dir,
-        junit_results=junit,
-        expected_commit=args.commit,
-    )
-    m61_ids = (
-        [f"N{n:02d}" for n in range(1, 13)]
-        + [f"PRE-{n:02d}" for n in range(1, 7)]
-        + ["WS01", "SSE01"]
-    )
-    validate_test_matrix(
-        args.reports_dir / "M6_1_TEST_MATRIX.md",
-        expected_ids=m61_ids,
-        repo_root=args.repo_root,
-        reports_root=args.reports_dir,
-        junit_results=junit,
-        expected_commit=args.commit,
-    )
-    validate_acceptance_matrix(args.reports_dir / "M5_ACCEPTANCE_MATRIX.md", expected_count=34)
-    validate_acceptance_matrix(args.reports_dir / "M5_1_ACCEPTANCE_MATRIX.md", expected_count=20)
-    validate_acceptance_matrix(args.reports_dir / "M6_ACCEPTANCE_MATRIX.md", expected_count=30)
-    validate_acceptance_matrix(args.reports_dir / "M6_1_ACCEPTANCE_MATRIX.md", expected_count=34)
+    for fname, reg_key in (
+        ("M5_TEST_MATRIX.md", "m5_tests"),
+        ("M5_1_REGRESSION_MATRIX.md", "m5_1_tests"),
+        ("M6_TEST_MATRIX.md", "m6_tests"),
+        ("M6_1_TEST_MATRIX.md", "m6_1_tests"),
+    ):
+        validate_test_matrix(
+            args.reports_dir / fname,
+            expected_registry=registry[reg_key],
+            repo_root=args.repo_root,
+            reports_root=args.reports_dir,
+            junit_results=junit,
+            expected_commit=args.commit,
+        )
+
+    for fname, reg_key in (
+        ("M5_ACCEPTANCE_MATRIX.md", "m5_acceptance"),
+        ("M5_1_ACCEPTANCE_MATRIX.md", "m5_1_acceptance"),
+        ("M6_ACCEPTANCE_MATRIX.md", "m6_acceptance"),
+        ("M6_1_ACCEPTANCE_MATRIX.md", "m6_1_acceptance"),
+    ):
+        validate_acceptance_matrix(
+            args.reports_dir / fname, expected_registry=registry[reg_key]
+        )
+
+    validate_non_pytest_evidence(args.reports_dir, expected_commit=args.commit)
     print("REPORT_VALIDATION_PASS")
     return 0
 
