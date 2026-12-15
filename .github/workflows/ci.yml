@@ -56,7 +56,7 @@ jobs:
       - name: Create virtual environment from uv.lock
         run: |
           uv sync --frozen --extra dev --extra all
-          .venv/bin/pip check
+          uv pip check --python .venv/bin/python
 
       - name: Run Ruff
         run: .venv/bin/ruff check src tests examples
@@ -82,10 +82,15 @@ jobs:
         run: |
           uv venv /tmp/verify-core
           uv pip install --python /tmp/verify-core/bin/python dist/lybkov_auth-*.whl
-          /tmp/verify-core/bin/python -c "import lybkov_auth; print('CORE OK', lybkov_auth.__version__)"
+          /tmp/verify-core/bin/python -c "import lybkov_auth, importlib.util; assert importlib.util.find_spec('fastapi') is None; assert importlib.util.find_spec('django') is None; print('CORE OK', lybkov_auth.__version__)"
           uv venv /tmp/verify-sdist
           uv pip install --python /tmp/verify-sdist/bin/python dist/lybkov_auth-*.tar.gz
           /tmp/verify-sdist/bin/python -c "import lybkov_auth; print('SDIST OK', lybkov_auth.__version__)"
+          for extra in fastapi django drf redis postgresql sqlalchemy all; do
+            uv venv "/tmp/verify-${extra}"
+            uv pip install --python "/tmp/verify-${extra}/bin/python" "dist/lybkov_auth-$(.venv/bin/python -c 'import lybkov_auth; print(lybkov_auth.__version__)')-py3-none-any.whl[${extra}]"
+            "/tmp/verify-${extra}/bin/python" -c "import lybkov_auth; print('EXTRA OK', '${extra}')"
+          done
 
   secret-scan:
     runs-on: ubuntu-latest

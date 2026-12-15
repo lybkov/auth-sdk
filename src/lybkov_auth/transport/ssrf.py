@@ -3,19 +3,64 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import concurrent.futures
+import contextvars
 import ipaddress
 import socket
+import ssl
+import threading
+import time
 from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpcore
-from httpcore._backends.auto import AutoBackend
 
 from ..config import is_local_url
-from ..exceptions import ResponseValidationError
+from ..exceptions import AuthUnavailableError, ResponseValidationError
 
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_REQUEST_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "lybkov_auth_request_deadline", default=None
+)
+_DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_DNS_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_dns_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _DNS_EXECUTOR
+    if _DNS_EXECUTOR is None:
+        with _DNS_EXECUTOR_LOCK:
+            if _DNS_EXECUTOR is None:
+                _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=8,
+                    thread_name_prefix="lybkov-dns",
+                )
+                atexit.register(
+                    lambda: _DNS_EXECUTOR.shutdown(wait=False) if _DNS_EXECUTOR else None
+                )
+    return _DNS_EXECUTOR
+
+
+def set_request_deadline(deadline: float | None) -> contextvars.Token[float | None]:
+    return _REQUEST_DEADLINE.set(deadline)
+
+
+def reset_request_deadline(token: contextvars.Token[float | None]) -> None:
+    _REQUEST_DEADLINE.reset(token)
+
+
+def remaining_deadline_timeout(requested: float | None = None) -> float | None:
+    deadline = _REQUEST_DEADLINE.get()
+    if deadline is None:
+        return requested
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise AuthUnavailableError("Request exceeded overall deadline")
+    if requested is None:
+        return rem
+    return min(requested, rem)
 
 
 def is_blocked_ip(ip_str: str) -> bool:
@@ -90,6 +135,7 @@ def resolve_and_validate_host(
     issuer: str,
     allow_private_network: bool = False,
     allowed_local_hosts: tuple[str, ...] = (),
+    timeout: float | None = None,
     context: str = "URL",
 ) -> list[str]:
     """Synchronously resolve DNS once and validate all returned IPv4/IPv6 addresses."""
@@ -108,8 +154,17 @@ def resolve_and_validate_host(
             raise ResponseValidationError(f"{context} resolves to a blocked IP range")
         return [host]
 
+    eff_timeout = remaining_deadline_timeout(timeout)
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        if eff_timeout is not None:
+            fut = _get_dns_executor().submit(
+                socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
+            )
+            infos = fut.result(timeout=eff_timeout)
+        else:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (TimeoutError, concurrent.futures.TimeoutError):
+        raise AuthUnavailableError(f"{context} hostname resolution timed out") from None
     except socket.gaierror:
         raise ResponseValidationError(f"{context} hostname resolution failed") from None
     return _extract_validated_ips(infos, host=host, allow_private=allow_private, context=context)
@@ -148,7 +203,7 @@ async def async_resolve_and_validate_host(
             timeout=timeout,
         )
     except TimeoutError:
-        raise ResponseValidationError(f"{context} hostname resolution timed out") from None
+        raise AuthUnavailableError(f"{context} hostname resolution timed out") from None
     except socket.gaierror:
         raise ResponseValidationError(f"{context} hostname resolution failed") from None
     return _extract_validated_ips(infos, host=host, allow_private=allow_private, context=context)
@@ -201,6 +256,45 @@ def validate_outbound_url(
     return url
 
 
+class _DeadlineSyncStream(httpcore.NetworkStream):
+    """Wraps an httpcore NetworkStream to enforce the shared per-request wall-clock deadline."""
+
+    def __init__(self, inner: httpcore.NetworkStream) -> None:
+        self._inner = inner
+
+    def _cap(self, timeout: float | None) -> float | None:
+        try:
+            return remaining_deadline_timeout(timeout)
+        except AuthUnavailableError as exc:
+            self._inner.close()
+            raise httpcore.ReadTimeout(str(exc)) from exc
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._inner.read(max_bytes, timeout=self._cap(timeout))
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._inner.write(buffer, timeout=self._cap(timeout))
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        tls_stream = self._inner.start_tls(
+            ssl_context,
+            server_hostname=server_hostname,
+            timeout=self._cap(timeout),
+        )
+        return _DeadlineSyncStream(tls_stream)
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._inner.get_extra_info(info)
+
+
 class SSRFPinnedSyncBackend(httpcore.SyncBackend):
     """Sync network backend that validates DNS once and connects directly to the pinned IP."""
 
@@ -224,24 +318,30 @@ class SSRFPinnedSyncBackend(httpcore.SyncBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.NetworkStream:
+        eff_timeout = remaining_deadline_timeout(timeout)
         ips = resolve_and_validate_host(
             host,
             port,
             issuer=self._issuer,
             allow_private_network=self._allow_private_network,
             allowed_local_hosts=self._allowed_local_hosts,
+            timeout=eff_timeout,
             context="Outbound connection",
         )
         last_exc: Exception | None = None
         for ip in ips:
             try:
-                return super().connect_tcp(
+                connect_timeout = remaining_deadline_timeout(timeout)
+                stream = super().connect_tcp(
                     ip,
                     port,
-                    timeout=timeout,
+                    timeout=connect_timeout,
                     local_address=local_address,
                     socket_options=socket_options,
                 )
+                return _DeadlineSyncStream(stream)
+            except AuthUnavailableError:
+                raise
             except Exception as exc:
                 last_exc = exc
         assert last_exc is not None
@@ -262,7 +362,7 @@ class SSRFPinnedAsyncBackend(httpcore.AsyncNetworkBackend):
         self._issuer = issuer
         self._allow_private_network = allow_private_network
         self._allowed_local_hosts = allowed_local_hosts
-        self._delegate = delegate or AutoBackend()
+        self._delegate = delegate or httpcore.AnyIOBackend()
 
     async def connect_tcp(
         self,

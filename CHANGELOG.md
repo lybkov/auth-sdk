@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 (2026-12-15)
+
+- **NET-01:** Unified monotonic wall-clock deadline across DNS resolution, TCP connect, TLS handshake, headers, and streaming body (`<= 1.5s` for Access Validation), with non-blocking async DNS and bounded DNS worker pool.
+- **NET-02:** Replaced private `httpx` `_pool._network_backend` access with public `httpcore.ConnectionPool`/`AsyncConnectionPool` transports (`PinnedSyncTransport`, `PinnedAsyncTransport`).
+- **SEC-01:** Enforced `trust_proxy=True` requirement when HTTP proxy delegates target DNS resolution.
+- **Verification:** Verified concurrent OAuth refresh, crash recovery, WebSocket/SSE lifecycle, Django/DRF/FastAPI, all storage adapters, and legacy `auth_sdk` migration against real Auth M4.1 + PostgreSQL 16 + Redis 7.
+
 ## 0.2.0 (2026-12-15)
 
 Unified M5.1 stabilization & M6 adapters release:

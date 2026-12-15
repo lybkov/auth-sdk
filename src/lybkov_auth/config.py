@@ -107,6 +107,7 @@ class AuthConfig:
     timeout: float = 5.0
     access_timeout: float = 1.5
     proxy: str | None = None
+    trust_proxy: bool = False
     verify_tls: bool = True
     token_endpoint_auth_method: Literal["client_secret_basic", "client_secret_post", "none"] = (
         "client_secret_basic"
@@ -138,7 +139,7 @@ class AuthConfig:
     read_timeout: float = 5.0
     write_timeout: float = 5.0
     pool_timeout: float = 2.0
-    user_agent: str = "lybkov-auth/0.2.0"
+    user_agent: str = "lybkov-auth/0.2.1"
     _allowed_algorithms: tuple[str, ...] = field(default=("RS256",), repr=False)
 
     def __post_init__(self) -> None:
@@ -318,6 +319,7 @@ class AuthConfig:
             timeout=float(timeout_raw) if timeout_raw else 5.0,
             access_timeout=float(access_timeout_raw) if access_timeout_raw else 1.5,
             proxy=optional("PROXY"),
+            trust_proxy=_bool(optional("TRUST_PROXY") or "false"),
             verify_tls=_bool(verify_tls_raw) if verify_tls_raw else True,
             token_endpoint_auth_method=auth_method_raw,  # type: ignore[arg-type]
             cookie_secure=_bool(cookie_secure_raw) if cookie_secure_raw else True,

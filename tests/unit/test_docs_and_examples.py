@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 import lybkov_auth
 from lybkov_auth import AsyncAuthClient, AuthClient, AuthConfig
 
@@ -67,7 +69,10 @@ def test_client_attributes_and_public_exports_match_docs_t65() -> None:
         assert hasattr(lybkov_auth, sym)
 
 
-def test_runnable_examples_import_and_build_r35() -> None:
+def test_runnable_examples_import_and_build_r35(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
     for rel in (
         "examples/core_sync/app.py",
         "examples/core_async/app.py",
@@ -84,6 +89,8 @@ def test_runnable_examples_import_and_build_r35() -> None:
         if hasattr(mod, "build_client"):
             c = mod.build_client()
             assert c is not None
+            if hasattr(c, "close"):
+                c.close()
         elif hasattr(mod, "create_example_app"):
             app, _auth = mod.create_example_app()
             assert app is not None

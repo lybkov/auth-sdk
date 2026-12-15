@@ -11,8 +11,9 @@ from typing import Any
 import httpx
 
 from ..config import AuthConfig
-from ..exceptions import AuthUnavailableError, ResponseValidationError
-from .ssrf import SSRFPinnedAsyncBackend, SSRFPinnedSyncBackend, validate_outbound_url
+from ..exceptions import AuthUnavailableError, ConfigurationError, ResponseValidationError
+from .pinned import PinnedAsyncTransport, PinnedSyncTransport
+from .ssrf import reset_request_deadline, set_request_deadline, validate_outbound_url
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 
@@ -87,17 +88,18 @@ class SyncTransport:
                     resolve_dns=True,
                     context="Proxy",
                 )
-            http_transport = httpx.HTTPTransport(
-                verify=config.verify_tls,
-                proxy=config.proxy,
-                trust_env=False,
-            )
-            http_transport._pool._network_backend = SSRFPinnedSyncBackend(
+                if not config.trust_proxy:
+                    raise ConfigurationError(
+                        "HTTP proxy delegates target DNS resolution and cannot guarantee SDK SSRF "
+                        "pinning; set trust_proxy=True only for explicitly trusted proxies"
+                    )
+            effective_transport: httpx.BaseTransport = PinnedSyncTransport(
                 issuer=config.issuer,
                 allow_private_network=config.allow_private_network,
                 allowed_local_hosts=config.allowed_local_hosts,
+                verify=config.verify_tls,
+                proxy=config.proxy,
             )
-            effective_transport: httpx.BaseTransport = http_transport
         else:
             effective_transport = transport
 
@@ -132,75 +134,81 @@ class SyncTransport:
         auth: httpx.Auth | tuple[str, str] | None = None,
         timeout: float | None = None,
     ) -> httpx.Response:
+        total_timeout = timeout if timeout is not None else self._default_timeout
+        deadline = time.monotonic() + total_timeout
         validate_outbound_url(
             url,
             issuer=self.config.issuer,
             allow_private_network=self.config.allow_private_network,
             allowed_local_hosts=self.config.allowed_local_hosts,
-            resolve_dns=not self._custom_transport,
+            resolve_dns=False,  # Resolved once inside PinnedSyncTransport under deadline
             context=context,
         )
         limit = max_bytes if max_bytes is not None else self.config.max_response_bytes
-        total_timeout = timeout if timeout is not None else self._default_timeout
-        deadline = time.monotonic() + total_timeout
         attempts = (1 + max(0, retries)) if idempotent else 1
         last_exc: Exception | None = None
 
-        for attempt in range(attempts):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AuthUnavailableError(f"{context} request exceeded overall deadline")
-            req_timeout = _build_timeout(self.config, remaining)
-            try:
-                with self._client.stream(
-                    method,
-                    url,
-                    headers=headers,
-                    params=params,
-                    data=data,
-                    json=json,
-                    auth=auth,
-                    timeout=req_timeout,
-                ) as response:
-                    _check_content_length(response, limit, context)
-                    chunks: list[bytes] = []
-                    decoded_total = 0
-                    for chunk in response.iter_bytes():
-                        if time.monotonic() > deadline:
-                            raise AuthUnavailableError(
-                                f"{context} response exceeded overall deadline"
-                            )
-                        decoded_total += len(chunk)
-                        if decoded_total > limit or response.num_bytes_downloaded > limit:
-                            raise ResponseValidationError(f"{context} response exceeds max size")
-                        chunks.append(chunk)
-                    materialized = _materialize_streamed_response(response, chunks)
-            except (ResponseValidationError, AuthUnavailableError):
-                raise
-            except httpx.TimeoutException as exc:
-                last_exc = exc
-                if attempt + 1 < attempts and time.monotonic() < deadline:
+        dl_token = set_request_deadline(deadline)
+        try:
+            for attempt in range(attempts):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AuthUnavailableError(f"{context} request exceeded overall deadline")
+                req_timeout = _build_timeout(self.config, remaining)
+                try:
+                    with self._client.stream(
+                        method,
+                        url,
+                        headers=headers,
+                        params=params,
+                        data=data,
+                        json=json,
+                        auth=auth,
+                        timeout=req_timeout,
+                    ) as response:
+                        _check_content_length(response, limit, context)
+                        chunks: list[bytes] = []
+                        decoded_total = 0
+                        for chunk in response.iter_bytes():
+                            if time.monotonic() > deadline:
+                                raise AuthUnavailableError(
+                                    f"{context} response exceeded overall deadline"
+                                )
+                            decoded_total += len(chunk)
+                            if decoded_total > limit or response.num_bytes_downloaded > limit:
+                                raise ResponseValidationError(
+                                    f"{context} response exceeds max size"
+                                )
+                            chunks.append(chunk)
+                        materialized = _materialize_streamed_response(response, chunks)
+                except (ResponseValidationError, AuthUnavailableError):
+                    raise
+                except httpx.TimeoutException as exc:
+                    last_exc = exc
+                    if attempt + 1 < attempts and time.monotonic() < deadline:
+                        time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+                        continue
+                    raise AuthUnavailableError(f"{context} request timed out") from None
+                except httpx.TransportError as exc:
+                    last_exc = exc
+                    if attempt + 1 < attempts and time.monotonic() < deadline:
+                        time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+                        continue
+                    raise AuthUnavailableError(f"{context} transport failed") from None
+
+                if (
+                    materialized.status_code in _RETRYABLE_STATUSES
+                    and attempt + 1 < attempts
+                    and time.monotonic() < deadline
+                ):
                     time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
                     continue
-                raise AuthUnavailableError(f"{context} request timed out") from None
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt + 1 < attempts and time.monotonic() < deadline:
-                    time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
-                    continue
-                raise AuthUnavailableError(f"{context} transport failed") from None
 
-            if (
-                materialized.status_code in _RETRYABLE_STATUSES
-                and attempt + 1 < attempts
-                and time.monotonic() < deadline
-            ):
-                time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
-                continue
+                return materialized
 
-            return materialized
-
-        raise AuthUnavailableError(f"{context} request failed") from last_exc
+            raise AuthUnavailableError(f"{context} request failed") from last_exc
+        finally:
+            reset_request_deadline(dl_token)
 
 
 class AsyncTransport:
@@ -226,17 +234,18 @@ class AsyncTransport:
                     resolve_dns=False,
                     context="Proxy",
                 )
-            http_transport = httpx.AsyncHTTPTransport(
-                verify=config.verify_tls,
-                proxy=config.proxy,
-                trust_env=False,
-            )
-            http_transport._pool._network_backend = SSRFPinnedAsyncBackend(
+                if not config.trust_proxy:
+                    raise ConfigurationError(
+                        "HTTP proxy delegates target DNS resolution and cannot guarantee SDK SSRF "
+                        "pinning; set trust_proxy=True only for explicitly trusted proxies"
+                    )
+            effective_transport: httpx.AsyncBaseTransport = PinnedAsyncTransport(
                 issuer=config.issuer,
                 allow_private_network=config.allow_private_network,
                 allowed_local_hosts=config.allowed_local_hosts,
+                verify=config.verify_tls,
+                proxy=config.proxy,
             )
-            effective_transport: httpx.AsyncBaseTransport = http_transport
         else:
             effective_transport = transport
 
@@ -271,17 +280,17 @@ class AsyncTransport:
         auth: httpx.Auth | tuple[str, str] | None = None,
         timeout: float | None = None,
     ) -> httpx.Response:
+        total_timeout = timeout if timeout is not None else self._default_timeout
+        deadline = time.monotonic() + total_timeout
         validate_outbound_url(
             url,
             issuer=self.config.issuer,
             allow_private_network=self.config.allow_private_network,
             allowed_local_hosts=self.config.allowed_local_hosts,
-            resolve_dns=False,  # Resolved non-blockingly in SSRFPinnedAsyncBackend
+            resolve_dns=False,  # Resolved non-blockingly in PinnedAsyncTransport
             context=context,
         )
         limit = max_bytes if max_bytes is not None else self.config.max_response_bytes
-        total_timeout = timeout if timeout is not None else self._default_timeout
-        deadline = time.monotonic() + total_timeout
         attempts = (1 + max(0, retries)) if idempotent else 1
         last_exc: Exception | None = None
 
