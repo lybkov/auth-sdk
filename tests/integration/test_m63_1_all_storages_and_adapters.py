@@ -484,13 +484,14 @@ with AuthClient(cfg, session_store=st) as auth:
     from tests.integration.custom_storage_example import CustomDirectorySessionStore
 
     custom_dir = tmp_path / "custom_store"
-    custom_store = CustomDirectorySessionStore(custom_dir)
+    custom_key = b"c" * 32
+    custom_store = CustomDirectorySessionStore(custom_dir, encryption_key=custom_key)
     assert custom_store.supports_durable_refresh_recovery is True
     s_custom = _make_expired_session(f"m631-custom-{uuid4().hex[:8]}", current_rt)
     custom_store.create(s_custom)
     _run_subprocess_crash(
         f"from tests.integration.custom_storage_example import CustomDirectorySessionStore\n"
-        f"st = CustomDirectorySessionStore({str(custom_dir)!r})",
+        f"st = CustomDirectorySessionStore({str(custom_dir)!r}, encryption_key={custom_key!r})",
         s_custom.id,
     )
     current_rt = _verify_recover_and_next_rotate(custom_store, s_custom.id, current_rt)

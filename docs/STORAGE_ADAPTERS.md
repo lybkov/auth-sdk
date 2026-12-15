@@ -2,18 +2,29 @@
 
 Бизнес-логика SDK полностью отделена от физического хранения через `Protocol`-интерфейсы (`storage.interfaces`).
 
-## Доступные реализации (M5)
+## Доступные реализации
 
-| Назначение | Memory (тесты) | File | Redis (production) |
+| Назначение | Memory (тесты) | File / SQLite | Production (Redis / SQL) |
 |---|---|---|---|
-| Credentials / Registration | `InMemoryCredentialsStore` | `FileCredentialsStore` | — |
-| Sessions & Rotation | `InMemorySessionStore` / `Async*` | — | `RedisSessionStore` / `Async*` |
-| OAuth Pending State | `InMemoryPendingAuthorizationStore` / `Async*` | — | `RedisPendingAuthorizationStore` / `Async*` |
-| Back-Channel Logout | `InMemoryBackChannelStore` / `Async*` | — | `RedisBackChannelStore` / `Async*` |
-| Distributed Locks | `InMemoryLock` / `Async*` | — | `RedisDistributedLock` / `Async*` |
-| Data Deletion Receipts & Replay | `InMemoryDataDeletionStore` / `Async*` | — | `RedisDataDeletionStore` / `Async*` |
+| Credentials / Registration | `InMemoryCredentialsStore` | `FileCredentialsStore`, `SQLiteStorage` | `RedisSessionStore`*, `PostgreSQLStorage`, `SQLAlchemyStorage`, `DjangoORMStorage` |
+| Sessions & Rotation | `InMemorySessionStore` / `Async*` | `FileSessionStore`, `SQLiteStorage` / `Async*` | `RedisSessionStore` / `Async*`, `PostgreSQLStorage` / `Async*`, `SQLAlchemyStorage` / `Async*`, `DjangoORMStorage` |
+| OAuth Pending State | `InMemoryPendingAuthorizationStore` / `Async*` | `SQLiteStorage` / `Async*` | `RedisPendingAuthorizationStore` / `Async*`, `PostgreSQLStorage` / `Async*`, `SQLAlchemyStorage` / `Async*`, `DjangoORMStorage` |
+| Back-Channel Logout | `InMemoryBackChannelStore` / `Async*` | `SQLiteStorage` / `Async*` | `RedisBackChannelStore` / `Async*`, `PostgreSQLStorage` / `Async*`, `SQLAlchemyStorage` / `Async*`, `DjangoORMStorage` |
+| Distributed Locks | `InMemoryLock` / `Async*` | `SQLiteStorage` / `Async*` | `RedisDistributedLock` / `Async*`, `PostgreSQLStorage` / `Async*`, `SQLAlchemyStorage` / `Async*`, `DjangoORMStorage` |
+| Data Deletion Receipts & Replay | `InMemoryDataDeletionStore` / `Async*` | `SQLiteStorage` / `Async*` | `RedisDataDeletionStore` / `Async*`, `PostgreSQLStorage` / `Async*`, `SQLAlchemyStorage` / `Async*`, `DjangoORMStorage` |
 
-- `InMemory*` предназначены исключительно для тестов и однопроцессной разработки.
-- `RedisSessionStore` / `AsyncRedisSessionStore` шифруют сессии `AES-GCM` (AEAD) и используют атомарные Lua-скрипты без внешних Redis-зависимостей.
-- Пользовательские адаптеры подключаются передачей объекта, реализующего соответствующий `Protocol`, в `AuthClient(...)` / `AsyncAuthClient(...)`.
-- ORM-адаптеры (PostgreSQL, SQLite, Django/SQLAlchemy) планируются на M6.
+- `InMemory*` предназначены исключительно для тестов и однопроцессной разработки (`supports_durable_refresh_recovery = False`).
+- Все durable-хранилища поддерживают шифрование чувствительных данных (`StorageCipher`, `AES-256-GCM`) и атомарный Refresh Recovery 1.0 (`supports_durable_refresh_recovery = True`).
+
+## Пользовательский адаптер (`SessionStore` / `AsyncSessionStore`)
+
+При реализации собственного адаптера хранения сессий (см. эталонный пример [`tests/integration/custom_storage_example.py`](../tests/integration/custom_storage_example.py) — `CustomDirectorySessionStore`) необходимо соблюдать следующие требования:
+
+1. **Шифрование данных на диске:** использовать `lybkov_auth.storage.crypto.StorageCipher` (`AES-256-GCM` с `aad=session_id`), не хранить `access_token` / `refresh_token` / `id_token` в открытом JSON и выставлять права `0o600`.
+2. **Единая блокировка всех операций:** `create`, `get`, `replace`, `delete`, `revoke_matching`, `begin_rotation`, `complete_rotation` и `abandon_rotation` должны выполняться под общей межпроцессной и внутрипроцессной блокировкой по `session_id` (с запретом symlink / `O_NOFOLLOW`).
+3. **Атомарное изменение состояния:** обновлённая сессия и завершённое состояние ротации (`completed=True`, `completed_version`, `operation_status="completed"`) должны сохраняться одной атомарной операцией (одна запись файла через `mkstemp` + `fsync` + `os.replace`, либо одна транзакция БД / Lua-скрипт).
+4. **Защита от устаревших и отозванных записей:**
+   - проверять `sess.is_expired()` в `get` и `begin_rotation`;
+   - сверять `refresh_token_digest(sess.tokens.refresh_token) == old_refresh_digest` в `begin_rotation` и `complete_rotation` (возвращать `RotationClaim(status="stale")` при расхождении);
+   - в `complete_rotation` проверять наличие активной сессии и действующей аренды (`owner`, `not completed`, `lease_expires_at > now`); если сессия была удалена/отозвана, возвращать `False` и никогда не восстанавливать её.
+5. **Корректное аварийное восстановление:** использовать `resolve_rotation_operation(...)` из `lybkov_auth.storage.interfaces`, чтобы при захвате истёкшей аренды после падения процесса сохранялись `operation_id`, `source_generation`, `protocol_version`, `binding_key_id` и увеличивался счётчик `attempts`.
