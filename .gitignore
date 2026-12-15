@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+*.jwk
+credentials*.json
+
+# Reports, logs, archives
+REPORTS/
+M*/
+*.zip
+*.tar.gz
+*.tgz
+*.log
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
