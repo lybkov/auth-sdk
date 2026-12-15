@@ -72,6 +72,7 @@ class LocalSession:
     created_at: datetime
     expires_at: datetime
     version: int = 1
+    token_generation: int = 1
 
     def is_expired(self, now: datetime | None = None) -> bool:
         moment = now or utcnow()
@@ -90,6 +91,7 @@ class LocalSession:
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
             "version": self.version,
+            "token_generation": self.token_generation,
         }
 
     @classmethod
@@ -106,6 +108,7 @@ class LocalSession:
             created_at=created,
             expires_at=expires,
             version=int(payload.get("version", 1)),
+            token_generation=int(payload.get("token_generation", 1)),
         )
 
 

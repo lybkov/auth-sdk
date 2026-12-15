@@ -15,7 +15,12 @@ from ..exceptions import StateConflictError, StateError
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
-from .interfaces import RotationClaim, RotationRecord, refresh_token_digest
+from .interfaces import (
+    RotationClaim,
+    RotationRecord,
+    refresh_token_digest,
+    resolve_rotation_operation,
+)
 
 
 class InMemoryCredentialsStore:
@@ -212,7 +217,8 @@ def _session_matches(session: LocalSession, subject: str | None, sid: str | None
 
 
 class InMemorySessionStore:
-    def __init__(self) -> None:
+    def __init__(self, *, allow_in_memory_recovery: bool = False) -> None:
+        self.supports_durable_refresh_recovery = allow_in_memory_recovery
         self._sessions: dict[str, LocalSession] = {}
         self._rotations: dict[str, RotationRecord] = {}
         self._lock = threading.RLock()
@@ -263,6 +269,10 @@ class InMemorySessionStore:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         with self._lock:
             self._purge()
@@ -283,11 +293,16 @@ class InMemorySessionStore:
                     return RotationClaim(status="completed", session=current, record=existing)
                 if not existing.completed and existing.lease_expires_at > now:
                     return RotationClaim(status="in_progress", session=current, record=existing)
-            record = RotationRecord(
+            record = resolve_rotation_operation(
+                existing,
                 owner=owner,
                 old_refresh_digest=old_refresh_digest,
                 started_at=now,
                 lease_expires_at=now + timedelta(seconds=lease_ttl_seconds),
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
             )
             self._rotations[session_id] = record
             return RotationClaim(status="acquired", session=current, record=record)
@@ -322,7 +337,10 @@ class InMemorySessionStore:
                 return False
             self._sessions[session_id] = updated
             self._rotations[session_id] = replace(
-                record, completed=True, completed_version=updated.version
+                record,
+                completed=True,
+                completed_version=updated.version,
+                operation_status="completed",
             )
             return True
 
@@ -340,8 +358,9 @@ class InMemorySessionStore:
 
 
 class AsyncInMemorySessionStore:
-    def __init__(self) -> None:
-        self._sync = InMemorySessionStore()
+    def __init__(self, *, allow_in_memory_recovery: bool = False) -> None:
+        self.supports_durable_refresh_recovery = allow_in_memory_recovery
+        self._sync = InMemorySessionStore(allow_in_memory_recovery=allow_in_memory_recovery)
         self._lock: asyncio.Lock | None = None
 
     def _guard(self) -> asyncio.Lock:
@@ -376,6 +395,10 @@ class AsyncInMemorySessionStore:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         async with self._guard():
             return self._sync.begin_rotation(
@@ -383,6 +406,10 @@ class AsyncInMemorySessionStore:
                 owner=owner,
                 old_refresh_digest=old_refresh_digest,
                 lease_ttl_seconds=lease_ttl_seconds,
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
             )
 
     async def complete_rotation(

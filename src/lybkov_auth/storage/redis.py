@@ -108,6 +108,11 @@ local sess = cjson.decode(raw_sess)
 local t = redis.call('TIME')
 local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local raw_rot = redis.call('GET', KEYS[2])
+local prev_op_id = nil
+local prev_src_gen = tonumber(ARGV[6])
+local prev_proto = ARGV[7]
+local prev_binding = ARGV[8]
+local prev_attempts = 0
 if raw_rot then
   local rot = cjson.decode(raw_rot)
   if rot['completed'] then
@@ -121,6 +126,32 @@ if raw_rot then
   elseif tonumber(rot['lease_expires_at']) > now_ms then
     return 'busy'
   else
+    if (
+      rot['old_refresh_digest'] == ARGV[3]
+      and rot['operation_id'] ~= nil
+      and rot['operation_id'] ~= cjson.null
+      and rot['operation_id'] ~= ''
+    ) then
+      prev_op_id = rot['operation_id']
+      if rot['source_generation'] ~= nil and rot['source_generation'] ~= cjson.null then
+        prev_src_gen = tonumber(rot['source_generation'])
+      end
+      if (
+        rot['protocol_version'] ~= nil
+        and rot['protocol_version'] ~= cjson.null
+        and rot['protocol_version'] ~= ''
+      ) then
+        prev_proto = rot['protocol_version']
+      end
+      if (
+        (prev_binding == nil or prev_binding == '')
+        and rot['binding_key_id'] ~= nil
+        and rot['binding_key_id'] ~= cjson.null
+      ) then
+        prev_binding = rot['binding_key_id']
+      end
+      prev_attempts = tonumber(rot['attempts'] or 1)
+    end
     redis.call('DEL', KEYS[2])
   end
 end
@@ -128,13 +159,31 @@ if sess['d'] == cjson.null or sess['d'] ~= ARGV[1] then
   return 'already_rotated'
 end
 local lease_ms = tonumber(ARGV[4])
+local op_id_val = prev_op_id
+if op_id_val == nil then
+  if ARGV[5] ~= nil and ARGV[5] ~= '' then
+    op_id_val = ARGV[5]
+  else
+    op_id_val = cjson.null
+  end
+end
+local binding_val = cjson.null
+if prev_binding ~= nil and prev_binding ~= '' then
+  binding_val = prev_binding
+end
 local record = {
   owner = ARGV[2],
   old_refresh_digest = ARGV[3],
   started_at = now_ms,
   lease_expires_at = now_ms + lease_ms,
   completed = false,
-  completed_version = cjson.null
+  completed_version = cjson.null,
+  operation_id = op_id_val,
+  source_generation = prev_src_gen,
+  protocol_version = prev_proto,
+  binding_key_id = binding_val,
+  operation_status = (op_id_val ~= cjson.null) and 'in_flight' or 'pending',
+  attempts = prev_attempts + 1
 }
 local sess_ttl = redis.call('PTTL', KEYS[1])
 local rot_ttl = math.max(lease_ms + 300000, 300000)
@@ -307,6 +356,20 @@ def _parse_rotation_record(raw: str) -> RotationRecord | None:
                 if data.get("completed_version") is not None
                 else None
             ),
+            operation_id=(
+                str(data["operation_id"])
+                if data.get("operation_id") is not None
+                else None
+            ),
+            source_generation=int(data.get("source_generation", 1)),
+            protocol_version=str(data.get("protocol_version", "1.0")),
+            binding_key_id=(
+                str(data["binding_key_id"])
+                if data.get("binding_key_id") is not None
+                else None
+            ),
+            operation_status=str(data.get("operation_status", "pending")),
+            attempts=int(data.get("attempts", 0)),
         )
     except Exception:
         return None
@@ -349,6 +412,8 @@ class _RedisKeyspace:
 
 class RedisSessionStore:
     """Synchronous AEAD-encrypted Redis session store with atomic Lua rotation."""
+
+    supports_durable_refresh_recovery = True
 
     def __init__(
         self,
@@ -455,6 +520,10 @@ class RedisSessionStore:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         lease_ms = max(1, math.ceil(lease_ttl_seconds * 1000))
         status = _decode_str(
@@ -468,6 +537,10 @@ class RedisSessionStore:
                 owner,
                 old_refresh_digest,
                 lease_ms,
+                operation_id or "",
+                source_generation,
+                protocol_version,
+                binding_key_id or "",
             )
         )
         if status == "missing":
@@ -513,6 +586,8 @@ class RedisSessionStore:
 
 class AsyncRedisSessionStore:
     """Asynchronous AEAD-encrypted Redis session store with atomic Lua rotation."""
+
+    supports_durable_refresh_recovery = True
 
     def __init__(
         self,
@@ -619,6 +694,10 @@ class AsyncRedisSessionStore:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         lease_ms = max(1, math.ceil(lease_ttl_seconds * 1000))
         status = _decode_str(
@@ -632,6 +711,10 @@ class AsyncRedisSessionStore:
                 owner,
                 old_refresh_digest,
                 lease_ms,
+                operation_id or "",
+                source_generation,
+                protocol_version,
+                binding_key_id or "",
             )
         )
         if status == "missing":

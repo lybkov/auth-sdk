@@ -165,12 +165,18 @@ def _oauth_error(response: httpx.Response) -> OAuthFlowError:
     if code and code not in _TOKEN_ERRORS and response.status_code >= 500:
         code = None
     if response.status_code == 429:
+        retry_after: float | None = None
+        raw_ra = response.headers.get("retry-after")
+        if raw_ra:
+            with suppress(ValueError):
+                retry_after = float(raw_ra)
         raise RateLimitError(
             "Token endpoint rate limited",
             code=code or "rate_limited",
+            retry_after=retry_after,
             correlation_id=corr_id,
         )
-    if response.status_code in (502, 503, 504):
+    if response.status_code >= 500:
         raise AuthUnavailableError(
             "Token endpoint unavailable",
             code=code or "unavailable",
@@ -363,13 +369,29 @@ class OAuthClient:
             user=_user_from_id_claims(id_claims, self.config),
         )
 
+    def supports_refresh_recovery(self) -> bool:
+        if (
+            not self.config.refresh_recovery_enabled
+            or self.config.client_type != "confidential"
+            or self.config.token_endpoint_auth_method == "none"
+            or self.config.client_secret is None
+        ):
+            return False
+        discovery = self._discovery.get_discovery()
+        return (
+            discovery.get("refresh_recovery_supported") is True
+            and str(discovery.get("refresh_recovery_version") or "") == "1.0"
+        )
+
     def refresh_tokens(
         self,
         refresh_token: str,
         *,
         scopes: tuple[str, ...] | None = None,
+        idempotency_key: str | None = None,
+        recovery_proof: str | None = None,
     ) -> OAuthTokens:
-        """Exchange a single-use refresh token. NEVER retried on network errors."""
+        """Exchange a refresh token, optionally with Refresh Recovery idempotency."""
         discovery = self._discovery.get_discovery()
         raw_form: dict[str, str] = {
             "grant_type": "refresh_token",
@@ -378,12 +400,18 @@ class OAuthClient:
         if scopes:
             raw_form["scope"] = " ".join(scopes)
         form, auth = _client_auth_args(self.config, raw_form)
+        headers: dict[str, str] = {}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        if recovery_proof is not None:
+            headers["X-Refresh-Recovery-Proof"] = recovery_proof
         response = self._transport.request(
             "POST",
             str(discovery["token_endpoint"]),
             context="Token refresh",
             data=form,
             auth=auth,
+            headers=headers or None,
             idempotent=False,
         )
         return _parse_token_response(response)
@@ -566,11 +594,27 @@ class AsyncOAuthClient:
             user=_user_from_id_claims(id_claims, self.config),
         )
 
+    async def supports_refresh_recovery(self) -> bool:
+        if (
+            not self.config.refresh_recovery_enabled
+            or self.config.client_type != "confidential"
+            or self.config.token_endpoint_auth_method == "none"
+            or self.config.client_secret is None
+        ):
+            return False
+        discovery = await self._discovery.get_discovery()
+        return (
+            discovery.get("refresh_recovery_supported") is True
+            and str(discovery.get("refresh_recovery_version") or "") == "1.0"
+        )
+
     async def refresh_tokens(
         self,
         refresh_token: str,
         *,
         scopes: tuple[str, ...] | None = None,
+        idempotency_key: str | None = None,
+        recovery_proof: str | None = None,
     ) -> OAuthTokens:
         discovery = await self._discovery.get_discovery()
         raw_form: dict[str, str] = {
@@ -580,12 +624,18 @@ class AsyncOAuthClient:
         if scopes:
             raw_form["scope"] = " ".join(scopes)
         form, auth = _client_auth_args(self.config, raw_form)
+        headers: dict[str, str] = {}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        if recovery_proof is not None:
+            headers["X-Refresh-Recovery-Proof"] = recovery_proof
         response = await self._transport.request(
             "POST",
             str(discovery["token_endpoint"]),
             context="Token refresh",
             data=form,
             auth=auth,
+            headers=headers or None,
             idempotent=False,
         )
         return _parse_token_response(response)

@@ -27,6 +27,14 @@ from ..models.user import AccessDecision, UserContext
 from ..oauth.client import AsyncOAuthClient, OAuthClient
 from ..permissions.access import AccessValidator, AsyncAccessValidator
 from ..storage.interfaces import AsyncSessionStore, SessionStore, refresh_token_digest
+from .recovery import (
+    REFRESH_RECOVERY_PROTOCOL_VERSION,
+    build_recovery_proof,
+    can_sign_recovery_proof,
+    new_operation_id,
+    retry_delay_seconds,
+    store_supports_refresh_recovery,
+)
 
 ACCESS_REFRESH_SKEW_SECONDS = 5.0
 
@@ -116,6 +124,7 @@ def _with_user(session: LocalSession, user: UserContext) -> LocalSession:
         created_at=session.created_at,
         expires_at=expires,
         version=session.version + 1,
+        token_generation=session.token_generation,
     )
 
 
@@ -140,6 +149,7 @@ def _with_tokens(config: AuthConfig, session: LocalSession, tokens: OAuthTokens)
         created_at=session.created_at,
         expires_at=expires,
         version=session.version + 1,
+        token_generation=session.token_generation + 1,
     )
 
 
@@ -191,11 +201,61 @@ class SessionManager:
     def cookies(self, session: LocalSession) -> tuple[CookieSpec, CookieSpec]:
         return _build_cookies(self.config, session)
 
+    def _plan_recovery(self) -> str | None:
+        if not store_supports_refresh_recovery(self._store) or not can_sign_recovery_proof(
+            self.config
+        ):
+            return None
+        fn = getattr(self._oauth, "supports_refresh_recovery", None)
+        if not callable(fn) or not fn():
+            return None
+        return new_operation_id()
+
+    def _execute_refresh(
+        self, current: LocalSession, *, owner: str, operation_id: str | None
+    ) -> OAuthTokens:
+        assert current.tokens.refresh_token is not None
+        if operation_id is None:
+            try:
+                return self._oauth.refresh_tokens(current.tokens.refresh_token)
+            except OAuthFlowError:
+                self._store.abandon_rotation(current.id, owner=owner)
+                self._store.delete(current.id)
+                raise SessionExpiredError("Refresh token rejected or revoked") from None
+            except (AuthUnavailableError, RateLimitError):
+                self._store.abandon_rotation(current.id, owner=owner)
+                raise
+
+        max_attempts = max(1, int(self.config.refresh_recovery_max_attempts))
+        for attempt in range(max_attempts):
+            proof_jwt, _ = build_recovery_proof(
+                self.config,
+                operation_id=operation_id,
+                refresh_token=current.tokens.refresh_token,
+            )
+            try:
+                return self._oauth.refresh_tokens(
+                    current.tokens.refresh_token,
+                    idempotency_key=operation_id,
+                    recovery_proof=proof_jwt,
+                )
+            except OAuthFlowError:
+                self._store.abandon_rotation(current.id, owner=owner)
+                self._store.delete(current.id)
+                raise SessionExpiredError("Refresh token rejected or revoked") from None
+            except (AuthUnavailableError, RateLimitError) as exc:
+                if attempt + 1 >= max_attempts:
+                    # Keep RotationRecord (with operation_id) for recovery on restart.
+                    raise
+                time.sleep(retry_delay_seconds(self.config, attempt, exc))
+        raise AuthUnavailableError("Refresh recovery exhausted retries")
+
     def _coordinate_refresh(self, session: LocalSession) -> LocalSession:
         if not session.tokens.refresh_token:
             raise SessionExpiredError("Access token expired and no refresh token is available")
         old_digest = refresh_token_digest(session.tokens.refresh_token)
         owner = _new_id()
+        planned_op_id = self._plan_recovery()
         deadline = time.monotonic() + self.config.refresh_lock_wait_seconds
 
         while True:
@@ -204,6 +264,9 @@ class SessionManager:
                 owner=owner,
                 old_refresh_digest=old_digest,
                 lease_ttl_seconds=self.config.refresh_lock_ttl_seconds,
+                operation_id=planned_op_id,
+                source_generation=session.token_generation,
+                protocol_version=REFRESH_RECOVERY_PROTOCOL_VERSION,
             )
             if claim.status == "missing":
                 raise SessionNotFoundError("Session missing during refresh")
@@ -213,16 +276,12 @@ class SessionManager:
                 return claim.session
             if claim.status == "acquired":
                 current = claim.session or session
-                assert current.tokens.refresh_token is not None
-                try:
-                    new_tokens = self._oauth.refresh_tokens(current.tokens.refresh_token)
-                except OAuthFlowError:
-                    self._store.abandon_rotation(current.id, owner=owner)
-                    self._store.delete(current.id)
-                    raise SessionExpiredError("Refresh token rejected or revoked") from None
-                except (AuthUnavailableError, RateLimitError):
-                    self._store.abandon_rotation(current.id, owner=owner)
-                    raise
+                effective_op_id = (
+                    claim.record.operation_id if claim.record is not None else planned_op_id
+                )
+                new_tokens = self._execute_refresh(
+                    current, owner=owner, operation_id=effective_op_id
+                )
                 updated = _with_tokens(self.config, current, new_tokens)
                 ok = self._store.complete_rotation(
                     current.id,
@@ -258,6 +317,9 @@ class SessionManager:
         if _access_needs_refresh(session) and session.tokens.refresh_token:
             session = self._coordinate_refresh(session)
             refreshed = True
+            if _access_needs_refresh(session) and session.tokens.refresh_token:
+                # Recovered Access Token already expired; refresh with new generation.
+                session = self._coordinate_refresh(session)
 
         try:
             decision = self._validator.require(
@@ -366,11 +428,65 @@ class AsyncSessionManager:
     def cookies(self, session: LocalSession) -> tuple[CookieSpec, CookieSpec]:
         return _build_cookies(self.config, session)
 
+    async def _plan_recovery(self) -> str | None:
+        if not store_supports_refresh_recovery(self._store) or not can_sign_recovery_proof(
+            self.config
+        ):
+            return None
+        fn = getattr(self._oauth, "supports_refresh_recovery", None)
+        if not callable(fn):
+            return None
+        res = fn()
+        if asyncio.iscoroutine(res):
+            res = await res
+        if not res:
+            return None
+        return new_operation_id()
+
+    async def _execute_refresh(
+        self, current: LocalSession, *, owner: str, operation_id: str | None
+    ) -> OAuthTokens:
+        assert current.tokens.refresh_token is not None
+        if operation_id is None:
+            try:
+                return await self._oauth.refresh_tokens(current.tokens.refresh_token)
+            except OAuthFlowError:
+                await self._store.abandon_rotation(current.id, owner=owner)
+                await self._store.delete(current.id)
+                raise SessionExpiredError("Refresh token rejected or revoked") from None
+            except (AuthUnavailableError, RateLimitError):
+                await self._store.abandon_rotation(current.id, owner=owner)
+                raise
+
+        max_attempts = max(1, int(self.config.refresh_recovery_max_attempts))
+        for attempt in range(max_attempts):
+            proof_jwt, _ = build_recovery_proof(
+                self.config,
+                operation_id=operation_id,
+                refresh_token=current.tokens.refresh_token,
+            )
+            try:
+                return await self._oauth.refresh_tokens(
+                    current.tokens.refresh_token,
+                    idempotency_key=operation_id,
+                    recovery_proof=proof_jwt,
+                )
+            except OAuthFlowError:
+                await self._store.abandon_rotation(current.id, owner=owner)
+                await self._store.delete(current.id)
+                raise SessionExpiredError("Refresh token rejected or revoked") from None
+            except (AuthUnavailableError, RateLimitError) as exc:
+                if attempt + 1 >= max_attempts:
+                    raise
+                await asyncio.sleep(retry_delay_seconds(self.config, attempt, exc))
+        raise AuthUnavailableError("Refresh recovery exhausted retries")
+
     async def _coordinate_refresh(self, session: LocalSession) -> LocalSession:
         if not session.tokens.refresh_token:
             raise SessionExpiredError("Access token expired and no refresh token is available")
         old_digest = refresh_token_digest(session.tokens.refresh_token)
         owner = _new_id()
+        planned_op_id = await self._plan_recovery()
         deadline = time.monotonic() + self.config.refresh_lock_wait_seconds
 
         while True:
@@ -379,6 +495,9 @@ class AsyncSessionManager:
                 owner=owner,
                 old_refresh_digest=old_digest,
                 lease_ttl_seconds=self.config.refresh_lock_ttl_seconds,
+                operation_id=planned_op_id,
+                source_generation=session.token_generation,
+                protocol_version=REFRESH_RECOVERY_PROTOCOL_VERSION,
             )
             if claim.status == "missing":
                 raise SessionNotFoundError("Session missing during refresh")
@@ -388,16 +507,12 @@ class AsyncSessionManager:
                 return claim.session
             if claim.status == "acquired":
                 current = claim.session or session
-                assert current.tokens.refresh_token is not None
-                try:
-                    new_tokens = await self._oauth.refresh_tokens(current.tokens.refresh_token)
-                except OAuthFlowError:
-                    await self._store.abandon_rotation(current.id, owner=owner)
-                    await self._store.delete(current.id)
-                    raise SessionExpiredError("Refresh token rejected or revoked") from None
-                except (AuthUnavailableError, RateLimitError):
-                    await self._store.abandon_rotation(current.id, owner=owner)
-                    raise
+                effective_op_id = (
+                    claim.record.operation_id if claim.record is not None else planned_op_id
+                )
+                new_tokens = await self._execute_refresh(
+                    current, owner=owner, operation_id=effective_op_id
+                )
                 updated = _with_tokens(self.config, current, new_tokens)
                 ok = await self._store.complete_rotation(
                     current.id,
@@ -433,6 +548,8 @@ class AsyncSessionManager:
         if _access_needs_refresh(session) and session.tokens.refresh_token:
             session = await self._coordinate_refresh(session)
             refreshed = True
+            if _access_needs_refresh(session) and session.tokens.refresh_token:
+                session = await self._coordinate_refresh(session)
 
         try:
             decision = await self._validator.require(

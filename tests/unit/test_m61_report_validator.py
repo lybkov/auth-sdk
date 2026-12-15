@@ -32,7 +32,17 @@ def _setup_fixture(
         "v8.30.1\nno leaks found\n", encoding="utf-8"
     )
     (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
-        json.dumps({"head_sha": "abc123", "conclusion": "success"}), encoding="utf-8"
+        json.dumps(
+            {
+                "head_sha": "abc123",
+                "conclusion": "success",
+                "jobs": [{"name": "test-and-build", "conclusion": "success"}],
+                "real_auth_deployed": True,
+                "auth_commit_sha": "auth123",
+                "refresh_recovery_verified": True,
+            }
+        ),
+        encoding="utf-8",
     )
     junit_path = reports / "LOGS" / "unit.xml"
     junit_path.write_text(junit_body, encoding="utf-8")
@@ -181,3 +191,76 @@ def test_validator_positive_and_all_9_negative_cases(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="placeholder acceptance criterion"):
         validate_acceptance_matrix(ac_path, expected_registry={"A01": "Критерий приёмки A01"})
+
+    # 10. Skipped CI job
+    (reports / "LOGS" / "gitleaks" / "gitleaks.log").write_text(
+        "v8.30.1\nno leaks found\n", encoding="utf-8"
+    )
+    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
+        json.dumps(
+            {
+                "head_sha": "abc123",
+                "conclusion": "success",
+                "jobs": [{"name": "integration", "conclusion": "skipped"}],
+                "real_auth_deployed": True,
+                "auth_commit_sha": "auth123",
+                "refresh_recovery_verified": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="CI job not successful"):
+        validate_non_pytest_evidence(reports, expected_commit="abc123")
+
+    # 11. Auth cloned without deployment
+    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
+        json.dumps(
+            {
+                "head_sha": "abc123",
+                "conclusion": "success",
+                "jobs": [{"name": "test-and-build", "conclusion": "success"}],
+                "real_auth_deployed": False,
+                "auth_commit_sha": "auth123",
+                "refresh_recovery_verified": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="real Auth deployment"):
+        validate_non_pytest_evidence(reports, expected_commit="abc123")
+
+    # 12. Unverified Refresh Recovery
+    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
+        json.dumps(
+            {
+                "head_sha": "abc123",
+                "conclusion": "success",
+                "jobs": [{"name": "test-and-build", "conclusion": "success"}],
+                "real_auth_deployed": True,
+                "auth_commit_sha": "auth123",
+                "refresh_recovery_verified": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Refresh Recovery"):
+        validate_non_pytest_evidence(reports, expected_commit="abc123")
+
+    # 13. Mismatched test_file vs node_id
+    bad_file_row = good_row.replace(
+        "| tests/unit/test_sample.py | tests/unit/test_sample.py::test_ok |",
+        "| tests/unit/test_other.py | tests/unit/test_sample.py::test_ok |",
+    )
+    r13, rp13, j13 = _setup_fixture(tmp_path / "n13", junit_pass, bad_file_row)
+    (r13 / "tests" / "unit" / "test_other.py").write_text(
+        "def test_ok(): pass\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="!= node_id file"):
+        validate_test_matrix(
+            rp13 / "M_TEST.md",
+            expected_registry=reg,
+            repo_root=r13,
+            reports_root=rp13,
+            junit_results=j13,
+            expected_commit="abc123",
+        )

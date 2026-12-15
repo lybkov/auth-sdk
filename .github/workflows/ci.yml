@@ -68,19 +68,76 @@ jobs:
       - name: Run unit and M6 adapter/storage tests
         run: .venv/bin/python -m pytest tests/unit -ra
 
-      - name: Run Redis & PostgreSQL integration tests (and real Auth M4.1 if AUTH_REPO_TOKEN is set)
+      - name: Deploy Real Auth M6.3 and run full integration suite
+        if: matrix.python-version == '3.11'
         env:
           LYBKOV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           LYBKOV_TEST_POSTGRES_DSN: postgresql://auth:authpass0123456789abcdef01234567@127.0.0.1:5432/auth
           AUTH_REPO_TOKEN: ${{ secrets.AUTH_REPO_TOKEN }}
+          AUTH_COMMIT_SHA: "088f665369998fbfc685adc5428a619e93965d6f"
         run: |
-          if [ -n "${AUTH_REPO_TOKEN}" ]; then
-            git clone --depth 1 "https://x-access-token:${AUTH_REPO_TOKEN}@github.com/lybkov/auth.git" /tmp/auth-m41
-            echo "Cloned Auth M4.1 for CI integration"
-          else
-            echo "Note: AUTH_REPO_TOKEN secret is not configured in repository settings; running Redis/PostgreSQL integration suite."
+          if [ -z "${AUTH_REPO_TOKEN}" ]; then
+            echo "ERROR: AUTH_REPO_TOKEN is required to deploy real Auth M6.3 in CI" >&2
+            exit 1
           fi
-          .venv/bin/python -m pytest tests/integration -ra
+          git clone "https://x-access-token:${AUTH_REPO_TOKEN}@github.com/lybkov/auth.git" /tmp/auth-m63
+          git -C /tmp/auth-m63 checkout "${AUTH_COMMIT_SHA}"
+          ACTUAL_SHA=$(git -C /tmp/auth-m63 rev-parse HEAD)
+          if [ "${ACTUAL_SHA}" != "${AUTH_COMMIT_SHA}" ]; then
+            echo "ERROR: Auth commit mismatch: ${ACTUAL_SHA} != ${AUTH_COMMIT_SHA}" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/auth-secrets/keys
+          printf '%s' 'authpass0123456789abcdef01234567' > /tmp/auth-secrets/postgres_password
+          printf '%s' 'redispass0123456789abcdef0123456' > /tmp/auth-secrets/redis_password
+          openssl rand -hex 32 > /tmp/auth-secrets/password_rate_key
+          for kind in totp recovery pat refresh_recovery; do
+            for ver in 1 2; do
+              openssl rand -hex 32 > "/tmp/auth-secrets/keys/${kind}_key_${ver}"
+            done
+          done
+          chmod 600 /tmp/auth-secrets/* /tmp/auth-secrets/keys/* 2>/dev/null || true
+          export AUTH_ENVIRONMENT=development
+          export AUTH_PUBLIC_HOST=127.0.0.1:8000
+          export AUTH_SECRETS_DIR=/tmp/auth-secrets
+          export AUTH_TOTP_KEYS_DIR=/tmp/auth-secrets/keys
+          export AUTH_PAT_KEYS_DIR=/tmp/auth-secrets/keys
+          export AUTH_REFRESH_RECOVERY_KEYS_DIR=/tmp/auth-secrets/keys
+          export AUTH_OIDC_KEY_DIRECTORY=/tmp/auth-secrets/keys
+          export AUTH_POSTGRES_HOST=127.0.0.1
+          export AUTH_POSTGRES_PORT=5432
+          export AUTH_POSTGRES_USER=auth
+          export AUTH_POSTGRES_DB=auth
+          export AUTH_REDIS_HOST=127.0.0.1
+          export AUTH_REDIS_PORT=6379
+          export AUTH_ENABLE_AUTO_APP_REGISTRATION=true
+          (
+            cd /tmp/auth-m63/backend
+            uv sync --locked
+            .venv/bin/alembic upgrade head
+            .venv/bin/uvicorn auth.api:create_app --factory --host 127.0.0.1 --port 8000 > /tmp/auth-server.log 2>&1 &
+            echo $! > /tmp/auth-server.pid
+            .venv/bin/celery -A auth.tasks worker --loglevel=info > /tmp/auth-celery.log 2>&1 &
+            echo $! > /tmp/auth-celery.pid
+          )
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/.well-known/openid-configuration >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8000/.well-known/openid-configuration >/dev/null
+          export LYBKOV_REAL_AUTH_URL=http://127.0.0.1:8000
+          mkdir -p REPORTS/LOGS/ci REPORTS/LOGS/junit
+          .venv/bin/python -m pytest tests/integration -ra --junitxml=REPORTS/LOGS/junit/integration.xml | tee REPORTS/LOGS/ci/integration.log
+          kill $(cat /tmp/auth-server.pid) $(cat /tmp/auth-celery.pid) 2>/dev/null || true
+
+      - name: Run Redis & PostgreSQL integration tests (non-3.11 matrix)
+        if: matrix.python-version != '3.11'
+        env:
+          LYBKOV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          LYBKOV_TEST_POSTGRES_DSN: postgresql://auth:authpass0123456789abcdef01234567@127.0.0.1:5432/auth
+        run: .venv/bin/python -m pytest tests/integration/test_storage_integration.py -ra
 
       - name: Build wheel and sdist
         if: matrix.python-version == '3.11'

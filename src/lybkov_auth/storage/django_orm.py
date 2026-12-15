@@ -15,11 +15,18 @@ from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
 from .crypto import StorageCipher
-from .interfaces import RotationClaim, refresh_token_digest
+from .interfaces import (
+    RotationClaim,
+    RotationRecord,
+    refresh_token_digest,
+    resolve_rotation_operation,
+)
 
 
 class DjangoORMStorage:
     """Django ORM adapter implementing sync Core storage protocols with configurable db alias."""
+
+    supports_durable_refresh_recovery = True
 
     def __init__(
         self,
@@ -231,6 +238,10 @@ class DjangoORMStorage:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         m = self._models()
         now = utcnow()
@@ -262,26 +273,80 @@ class DjangoORMStorage:
                 .filter(namespace=self.namespace, lock_key=rot_key)
                 .first()
             )
-            if rrow is not None and rrow.expires_at > now:
+            existing_rec: RotationRecord | None = None
+            if rrow is not None:
                 with suppress(ValueError, TypeError):
                     meta = json.loads(str(rrow.owner))
-                    if meta.get("completed"):
-                        return RotationClaim(status="completed", session=sess)
-                return RotationClaim(status="in_progress")
+                    meta_lease_raw = meta.get("lease_expires_at")
+                    meta_lease = (
+                        datetime.fromisoformat(str(meta_lease_raw))
+                        if meta_lease_raw is not None
+                        else rrow.expires_at
+                    )
+                    existing_rec = RotationRecord(
+                        owner=str(meta.get("owner", "")),
+                        old_refresh_digest=str(meta.get("digest", "")),
+                        started_at=now,
+                        lease_expires_at=meta_lease,
+                        completed=bool(meta.get("completed", False)),
+                        operation_id=meta.get("operation_id"),
+                        source_generation=int(meta.get("source_generation", 1)),
+                        protocol_version=str(meta.get("protocol_version", "1.0")),
+                        binding_key_id=meta.get("binding_key_id"),
+                        operation_status=str(meta.get("operation_status", "pending")),
+                        attempts=int(meta.get("attempts", 0)),
+                    )
+                    if (
+                        existing_rec.completed
+                        and existing_rec.old_refresh_digest == old_refresh_digest
+                    ):
+                        return RotationClaim(
+                            status="completed", session=sess, record=existing_rec
+                        )
+                    if not existing_rec.completed and meta_lease > now:
+                        return RotationClaim(
+                            status="in_progress", session=sess, record=existing_rec
+                        )
 
-            payload = json.dumps({"owner": owner, "digest": old_refresh_digest, "completed": False})
+            rec = resolve_rotation_operation(
+                existing_rec,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                started_at=now,
+                lease_expires_at=lease_exp,
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
+            )
+            payload = json.dumps(
+                {
+                    "owner": rec.owner,
+                    "digest": rec.old_refresh_digest,
+                    "completed": False,
+                    "lease_expires_at": lease_exp.isoformat(),
+                    "operation_id": rec.operation_id,
+                    "source_generation": rec.source_generation,
+                    "protocol_version": rec.protocol_version,
+                    "binding_key_id": rec.binding_key_id,
+                    "operation_status": rec.operation_status,
+                    "attempts": rec.attempts,
+                }
+            )
+            # Keep rotation record across purge_expired() until session expiry.
+            record_retention = max(lease_exp, srow.expires_at)
             if rrow is None:
                 m.AuthLockRecord.objects.using(self.using).create(
                     namespace=self.namespace,
                     lock_key=rot_key,
                     owner=payload,
-                    expires_at=lease_exp,
+                    expires_at=record_retention,
                 )
             else:
                 rrow.owner = payload
-                rrow.expires_at = lease_exp
+                rrow.expires_at = record_retention
                 rrow.save(using=self.using)
-            return RotationClaim(status="acquired", session=sess)
+            return RotationClaim(status="acquired", session=sess, record=rec)
 
     def complete_rotation(
         self,
@@ -300,27 +365,43 @@ class DjangoORMStorage:
             else None
         )
         with self._atomic():
-            rrow = (
-                m.AuthLockRecord.objects.using(self.using)
-                .select_for_update()
-                .filter(namespace=self.namespace, lock_key=rot_key)
-                .first()
-            )
-            if rrow is not None:
-                try:
-                    meta = json.loads(str(rrow.owner))
-                    if meta.get("owner") != owner or meta.get("digest") != old_refresh_digest:
-                        return False
-                except Exception:
-                    return False
-
             srow = (
                 m.AuthSessionRecord.objects.using(self.using)
                 .select_for_update()
                 .filter(namespace=self.namespace, session_id=session_id)
                 .first()
             )
-            if srow is None or int(srow.version) >= updated.version:
+            if (
+                srow is None
+                or int(srow.version) >= updated.version
+                or srow.refresh_digest != old_refresh_digest
+            ):
+                return False
+
+            rrow = (
+                m.AuthLockRecord.objects.using(self.using)
+                .select_for_update()
+                .filter(namespace=self.namespace, lock_key=rot_key)
+                .first()
+            )
+            if rrow is None:
+                return False
+            try:
+                meta = json.loads(str(rrow.owner))
+                meta_lease_raw = meta.get("lease_expires_at")
+                meta_lease = (
+                    datetime.fromisoformat(str(meta_lease_raw))
+                    if meta_lease_raw is not None
+                    else rrow.expires_at
+                )
+                if (
+                    bool(meta.get("completed", False))
+                    or meta.get("owner") != owner
+                    or meta.get("digest") != old_refresh_digest
+                    or meta_lease <= now
+                ):
+                    return False
+            except Exception:
                 return False
 
             srow.version = updated.version
@@ -329,12 +410,16 @@ class DjangoORMStorage:
             srow.payload = self._encode_session(updated)
             srow.save(using=self.using)
 
-            if rrow is not None:
-                rrow.owner = json.dumps(
-                    {"owner": owner, "digest": old_refresh_digest, "completed": True}
-                )
-                rrow.expires_at = now + timedelta(seconds=30)
-                rrow.save(using=self.using)
+            rrow.owner = json.dumps(
+                {
+                    "owner": owner,
+                    "digest": old_refresh_digest,
+                    "completed": True,
+                    "operation_id": meta.get("operation_id"),
+                }
+            )
+            rrow.expires_at = now + timedelta(seconds=30)
+            rrow.save(using=self.using)
             return True
 
     def abandon_rotation(self, session_id: str, *, owner: str) -> None:

@@ -12,7 +12,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ..config import SecretValue
@@ -21,7 +21,12 @@ from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
 from .crypto import StorageCipher
-from .interfaces import RotationClaim, RotationRecord, refresh_token_digest
+from .interfaces import (
+    RotationClaim,
+    RotationRecord,
+    refresh_token_digest,
+    resolve_rotation_operation,
+)
 
 SCHEMA_VERSION = 1
 
@@ -59,6 +64,12 @@ CREATE TABLE IF NOT EXISTS lybkov_auth_rotations (
     lease_expires_at REAL NOT NULL,
     completed INTEGER NOT NULL DEFAULT 0,
     completed_version INTEGER,
+    operation_id TEXT,
+    source_generation INTEGER NOT NULL DEFAULT 1,
+    protocol_version TEXT NOT NULL DEFAULT '1.0',
+    binding_key_id TEXT,
+    operation_status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (namespace, session_id)
 );
 CREATE TABLE IF NOT EXISTS lybkov_auth_pending (
@@ -116,6 +127,7 @@ class SQLiteStorage:
         self._wal = wal
         self._timeout = timeout
         self._lock = threading.RLock()
+        self.supports_durable_refresh_recovery = str(self.path) != ":memory:"
         if str(self.path) != ":memory:":
             if self.path.is_symlink():
                 raise StorageError("SQLite storage path must not be a symlink")
@@ -152,6 +164,20 @@ class SQLiteStorage:
     def _init_schema(self) -> None:
         with self._tx(immediate=True) as conn:
             conn.executescript(_DDL)
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(lybkov_auth_rotations)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("operation_id", "TEXT"),
+                ("source_generation", "INTEGER NOT NULL DEFAULT 1"),
+                ("protocol_version", "TEXT NOT NULL DEFAULT '1.0'"),
+                ("binding_key_id", "TEXT"),
+                ("operation_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE lybkov_auth_rotations ADD COLUMN {col_name} {col_ddl}")
             conn.execute(
                 "INSERT OR IGNORE INTO lybkov_auth_schema (id, version) VALUES (1, ?)",
                 (SCHEMA_VERSION,),
@@ -388,6 +414,10 @@ class SQLiteStorage:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         now = utcnow()
         now_ts = now.timestamp()
@@ -405,44 +435,83 @@ class SQLiteStorage:
                 "SELECT * FROM lybkov_auth_rotations WHERE namespace = ? AND session_id = ?",
                 (self.namespace, session_id),
             ).fetchone()
+            existing_rec: RotationRecord | None = None
             if rot is not None:
-                if bool(rot["completed"]) and rot["old_refresh_digest"] == old_refresh_digest:
-                    return RotationClaim(status="completed", session=sess)
-                if not bool(rot["completed"]) and float(rot["lease_expires_at"]) > now_ts:
-                    return RotationClaim(status="in_progress", session=sess)
+                existing_rec = RotationRecord(
+                    owner=str(rot["owner"]),
+                    old_refresh_digest=str(rot["old_refresh_digest"]),
+                    started_at=datetime.fromtimestamp(float(rot["started_at"]), tz=UTC),
+                    lease_expires_at=datetime.fromtimestamp(float(rot["lease_expires_at"]), tz=UTC),
+                    completed=bool(rot["completed"]),
+                    completed_version=(
+                        int(rot["completed_version"])
+                        if rot["completed_version"] is not None
+                        else None
+                    ),
+                    operation_id=(
+                        str(rot["operation_id"]) if rot["operation_id"] is not None else None
+                    ),
+                    source_generation=int(rot["source_generation"] or 1),
+                    protocol_version=str(rot["protocol_version"] or "1.0"),
+                    binding_key_id=(
+                        str(rot["binding_key_id"]) if rot["binding_key_id"] is not None else None
+                    ),
+                    operation_status=str(rot["operation_status"] or "pending"),
+                    attempts=int(rot["attempts"] or 0),
+                )
+                if existing_rec.completed and existing_rec.old_refresh_digest == old_refresh_digest:
+                    return RotationClaim(status="completed", session=sess, record=existing_rec)
+                if not existing_rec.completed and float(rot["lease_expires_at"]) > now_ts:
+                    return RotationClaim(status="in_progress", session=sess, record=existing_rec)
             lease_exp = now + timedelta(seconds=lease_ttl_seconds)
+            rec = resolve_rotation_operation(
+                existing_rec,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                started_at=now,
+                lease_expires_at=lease_exp,
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
+            )
             conn.execute(
                 """
                 INSERT INTO lybkov_auth_rotations
-                    (namespace, session_id, owner, old_refresh_digest, started_at, lease_expires_at, completed, completed_version)
-                VALUES (?, ?, ?, ?, ?, ?, 0, NULL)
+                    (namespace, session_id, owner, old_refresh_digest, started_at, lease_expires_at,
+                     completed, completed_version, operation_id, source_generation, protocol_version,
+                     binding_key_id, operation_status, attempts)
+                VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(namespace, session_id) DO UPDATE SET
                     owner = excluded.owner,
                     old_refresh_digest = excluded.old_refresh_digest,
                     started_at = excluded.started_at,
                     lease_expires_at = excluded.lease_expires_at,
                     completed = 0,
-                    completed_version = NULL
+                    completed_version = NULL,
+                    operation_id = excluded.operation_id,
+                    source_generation = excluded.source_generation,
+                    protocol_version = excluded.protocol_version,
+                    binding_key_id = excluded.binding_key_id,
+                    operation_status = excluded.operation_status,
+                    attempts = excluded.attempts
                 """,
                 (
                     self.namespace,
                     session_id,
-                    owner,
-                    old_refresh_digest,
+                    rec.owner,
+                    rec.old_refresh_digest,
                     now_ts,
                     lease_exp.timestamp(),
+                    rec.operation_id,
+                    rec.source_generation,
+                    rec.protocol_version,
+                    rec.binding_key_id,
+                    rec.operation_status,
+                    rec.attempts,
                 ),
             )
-            return RotationClaim(
-                status="acquired",
-                session=sess,
-                record=RotationRecord(
-                    owner=owner,
-                    old_refresh_digest=old_refresh_digest,
-                    started_at=now,
-                    lease_expires_at=lease_exp,
-                ),
-            )
+            return RotationClaim(status="acquired", session=sess, record=rec)
 
     def complete_rotation(
         self,

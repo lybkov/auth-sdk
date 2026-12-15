@@ -115,6 +115,7 @@ from .storage import (
     AsyncRedisReplayGuard,
     AsyncRedisSessionStore,
     FileCredentialsStore,
+    FileSessionStore,
     InMemoryBackChannelStore,
     InMemoryCredentialsStore,
     InMemoryDataDeletionStore,
@@ -122,6 +123,7 @@ from .storage import (
     InMemoryPendingAuthorizationStore,
     InMemoryReplayGuard,
     InMemorySessionStore,
+    PostgreSQLStorage,
     RedisBackChannelStore,
     RedisDataDeletionStore,
     RedisDistributedLock,
@@ -132,7 +134,7 @@ from .storage import (
     migrate_redis_sessions,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "PRODUCTION_ISSUER",
@@ -201,6 +203,7 @@ __all__ = [
     "DiscoveryService",
     "ExchangedCredentials",
     "FileCredentialsStore",
+    "FileSessionStore",
     "IdTokenClaims",
     "InMemoryBackChannelStore",
     "InMemoryCredentialsStore",
@@ -217,6 +220,7 @@ __all__ = [
     "OAuthFlowError",
     "OAuthTokens",
     "PermissionDeniedError",
+    "PostgreSQLStorage",
     "PreparedConnectionIntent",
     "ProfilePicture",
     "ProfileService",

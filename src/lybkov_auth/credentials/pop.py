@@ -16,6 +16,7 @@ from ..exceptions import CredentialsError
 POP_ALG = "Ed25519"
 POP_AUDIENCE = "auth:app-credentials"
 INTENT_POP_AUDIENCE = "auth:app-connect-intent"
+REFRESH_RECOVERY_AUDIENCE = "auth:oauth-refresh-recovery"
 POP_TTL_SECONDS = 60
 _ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 
@@ -103,3 +104,56 @@ def public_jwk_from_private(private_jwk: Mapping[str, Any]) -> dict[str, Any]:
 
 def canonical_json(data: Mapping[str, Any]) -> str:
     return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def sign_refresh_recovery_proof(
+    *,
+    client_id: str,
+    operation_id: str,
+    refresh_token: str,
+    instance_private_jwk: Mapping[str, Any] | None = None,
+    client_secret: str | None = None,
+    ttl_seconds: int = POP_TTL_SECONDS,
+) -> tuple[str, str]:
+    """Sign a single-use Refresh Recovery proof JWT and return (jwt, binding_key_id)."""
+    now = int(time.time())
+    rth = hashlib.sha256(refresh_token.encode("ascii")).hexdigest()
+    claims: dict[str, Any] = {
+        "iss": client_id,
+        "aud": REFRESH_RECOVERY_AUDIENCE,
+        "op": "refresh_recovery",
+        "client_id": client_id,
+        "idempotency_key": operation_id,
+        "rth": rth,
+        "jti": str(uuid4()),
+        "iat": now,
+        "exp": now + min(max(1, ttl_seconds), POP_TTL_SECONDS),
+    }
+    if instance_private_jwk:
+        key = jwk.OKPKey.import_key(dict(instance_private_jwk))
+        token = str(
+            jwt.encode(
+                {"alg": POP_ALG, "typ": "refresh-recovery-pop+jwt"},
+                claims,
+                key,
+                algorithms=[POP_ALG],
+            )
+        )
+        return token, f"ed25519:{key.thumbprint()}"
+    if client_secret:
+        hmac_key = hashlib.sha256(
+            b"auth:refresh-recovery-pop:v1:" + client_secret.encode("utf-8")
+        ).digest()
+        oct_key = jwk.OctKey.import_key(hmac_key)
+        token = str(
+            jwt.encode(
+                {"alg": "HS256", "typ": "refresh-recovery-pop+jwt"},
+                claims,
+                oct_key,
+                algorithms=["HS256"],
+            )
+        )
+        return token, "client_secret_hs256"
+    raise CredentialsError(
+        "Refresh Recovery requires instance_private_jwk or client_secret"
+    )

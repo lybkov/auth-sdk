@@ -15,7 +15,12 @@ from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import LocalSession
 from .crypto import StorageCipher
-from .interfaces import RotationClaim, RotationRecord, refresh_token_digest
+from .interfaces import (
+    RotationClaim,
+    RotationRecord,
+    refresh_token_digest,
+    resolve_rotation_operation,
+)
 
 
 def build_sqlalchemy_metadata() -> tuple[Any, dict[str, Any]]:
@@ -54,6 +59,12 @@ def build_sqlalchemy_metadata() -> tuple[Any, dict[str, Any]]:
         sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("completed", sa.Boolean, nullable=False, default=False),
         sa.Column("completed_version", sa.Integer, nullable=True),
+        sa.Column("operation_id", sa.String(128), nullable=True),
+        sa.Column("source_generation", sa.Integer, nullable=False, default=1),
+        sa.Column("protocol_version", sa.String(32), nullable=False, default="1.0"),
+        sa.Column("binding_key_id", sa.String(128), nullable=True),
+        sa.Column("operation_status", sa.String(32), nullable=False, default="pending"),
+        sa.Column("attempts", sa.Integer, nullable=False, default=0),
     )
     locks = sa.Table(
         "lybkov_auth_sa_locks",
@@ -101,6 +112,8 @@ class SQLAlchemyStorage:
     When ``external_session`` is supplied, only ``flush()`` is called; the caller
     retains full ownership of ``commit()`` and ``rollback()``.
     """
+
+    supports_durable_refresh_recovery = True
 
     def __init__(
         self,
@@ -349,6 +362,10 @@ class SQLAlchemyStorage:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         ts = self._tables["sessions"]
         tr = self._tables["rotations"]
@@ -366,17 +383,54 @@ class SQLAlchemyStorage:
                 return RotationClaim(status="completed", session=sess)
             rot = db.execute(
                 self._sa.select(
-                    tr.c.owner, tr.c.old_refresh_digest, tr.c.lease_expires_at, tr.c.completed
+                    tr.c.owner,
+                    tr.c.old_refresh_digest,
+                    tr.c.started_at,
+                    tr.c.lease_expires_at,
+                    tr.c.completed,
+                    tr.c.completed_version,
+                    tr.c.operation_id,
+                    tr.c.source_generation,
+                    tr.c.protocol_version,
+                    tr.c.binding_key_id,
+                    tr.c.operation_status,
+                    tr.c.attempts,
                 )
                 .where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
                 .with_for_update()
             ).first()
+            existing_rec: RotationRecord | None = None
             if rot is not None:
-                if bool(rot[3]) and rot[1] == old_refresh_digest:
-                    return RotationClaim(status="completed", session=sess)
-                if not bool(rot[3]) and _as_utc(rot[2]) > now:
-                    return RotationClaim(status="in_progress", session=sess)
+                existing_rec = RotationRecord(
+                    owner=str(rot[0]),
+                    old_refresh_digest=str(rot[1]),
+                    started_at=_as_utc(rot[2]),
+                    lease_expires_at=_as_utc(rot[3]),
+                    completed=bool(rot[4]),
+                    completed_version=int(rot[5]) if rot[5] is not None else None,
+                    operation_id=str(rot[6]) if rot[6] is not None else None,
+                    source_generation=int(rot[7] or 1),
+                    protocol_version=str(rot[8] or "1.0"),
+                    binding_key_id=str(rot[9]) if rot[9] is not None else None,
+                    operation_status=str(rot[10] or "pending"),
+                    attempts=int(rot[11] or 0),
+                )
+                if existing_rec.completed and existing_rec.old_refresh_digest == old_refresh_digest:
+                    return RotationClaim(status="completed", session=sess, record=existing_rec)
+                if not existing_rec.completed and _as_utc(rot[3]) > now:
+                    return RotationClaim(status="in_progress", session=sess, record=existing_rec)
             lease_exp = now + timedelta(seconds=lease_ttl_seconds)
+            rec = resolve_rotation_operation(
+                existing_rec,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                started_at=now,
+                lease_expires_at=lease_exp,
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
+            )
             if rot is None:
                 try:
                     with db.begin_nested():
@@ -384,12 +438,18 @@ class SQLAlchemyStorage:
                             tr.insert().values(
                                 namespace=self.namespace,
                                 session_id=session_id,
-                                owner=owner,
-                                old_refresh_digest=old_refresh_digest,
+                                owner=rec.owner,
+                                old_refresh_digest=rec.old_refresh_digest,
                                 started_at=now,
                                 lease_expires_at=lease_exp,
                                 completed=False,
                                 completed_version=None,
+                                operation_id=rec.operation_id,
+                                source_generation=rec.source_generation,
+                                protocol_version=rec.protocol_version,
+                                binding_key_id=rec.binding_key_id,
+                                operation_status=rec.operation_status,
+                                attempts=rec.attempts,
                             )
                         )
                 except self._sa.exc.IntegrityError:
@@ -399,24 +459,21 @@ class SQLAlchemyStorage:
                     tr.update()
                     .where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
                     .values(
-                        owner=owner,
-                        old_refresh_digest=old_refresh_digest,
+                        owner=rec.owner,
+                        old_refresh_digest=rec.old_refresh_digest,
                         started_at=now,
                         lease_expires_at=lease_exp,
                         completed=False,
                         completed_version=None,
+                        operation_id=rec.operation_id,
+                        source_generation=rec.source_generation,
+                        protocol_version=rec.protocol_version,
+                        binding_key_id=rec.binding_key_id,
+                        operation_status=rec.operation_status,
+                        attempts=rec.attempts,
                     )
                 )
-            return RotationClaim(
-                status="acquired",
-                session=sess,
-                record=RotationRecord(
-                    owner=owner,
-                    old_refresh_digest=old_refresh_digest,
-                    started_at=now,
-                    lease_expires_at=lease_exp,
-                ),
-            )
+            return RotationClaim(status="acquired", session=sess, record=rec)
 
     def complete_rotation(
         self,
@@ -435,10 +492,19 @@ class SQLAlchemyStorage:
             else None
         )
         with self._session() as db:
+            srow = db.execute(
+                self._sa.select(ts.c.refresh_digest)
+                .where(ts.c.namespace == self.namespace, ts.c.session_id == session_id)
+                .with_for_update()
+            ).first()
+            if srow is None or srow[0] != old_refresh_digest:
+                return False
             rot = db.execute(
                 self._sa.select(
                     tr.c.owner, tr.c.old_refresh_digest, tr.c.lease_expires_at, tr.c.completed
-                ).where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
+                )
+                .where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
+                .with_for_update()
             ).first()
             if (
                 rot is None
@@ -498,6 +564,8 @@ class SQLAlchemyStorage:
 
 class AsyncSQLAlchemyStorage:
     """Asynchronous SQLAlchemy 2 storage adapter using AsyncSession."""
+
+    supports_durable_refresh_recovery = True
 
     def __init__(
         self,
@@ -650,6 +718,10 @@ class AsyncSQLAlchemyStorage:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         ts = self._tables["sessions"]
         tr = self._tables["rotations"]
@@ -668,18 +740,55 @@ class AsyncSQLAlchemyStorage:
                 return RotationClaim(status="completed", session=sess)
             rres = await db.execute(
                 self._sa.select(
-                    tr.c.owner, tr.c.old_refresh_digest, tr.c.lease_expires_at, tr.c.completed
+                    tr.c.owner,
+                    tr.c.old_refresh_digest,
+                    tr.c.started_at,
+                    tr.c.lease_expires_at,
+                    tr.c.completed,
+                    tr.c.completed_version,
+                    tr.c.operation_id,
+                    tr.c.source_generation,
+                    tr.c.protocol_version,
+                    tr.c.binding_key_id,
+                    tr.c.operation_status,
+                    tr.c.attempts,
                 )
                 .where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
                 .with_for_update()
             )
             rot = rres.first()
+            existing_rec: RotationRecord | None = None
             if rot is not None:
-                if bool(rot[3]) and rot[1] == old_refresh_digest:
-                    return RotationClaim(status="completed", session=sess)
-                if not bool(rot[3]) and _as_utc(rot[2]) > now:
-                    return RotationClaim(status="in_progress", session=sess)
+                existing_rec = RotationRecord(
+                    owner=str(rot[0]),
+                    old_refresh_digest=str(rot[1]),
+                    started_at=_as_utc(rot[2]),
+                    lease_expires_at=_as_utc(rot[3]),
+                    completed=bool(rot[4]),
+                    completed_version=int(rot[5]) if rot[5] is not None else None,
+                    operation_id=str(rot[6]) if rot[6] is not None else None,
+                    source_generation=int(rot[7] or 1),
+                    protocol_version=str(rot[8] or "1.0"),
+                    binding_key_id=str(rot[9]) if rot[9] is not None else None,
+                    operation_status=str(rot[10] or "pending"),
+                    attempts=int(rot[11] or 0),
+                )
+                if existing_rec.completed and existing_rec.old_refresh_digest == old_refresh_digest:
+                    return RotationClaim(status="completed", session=sess, record=existing_rec)
+                if not existing_rec.completed and _as_utc(rot[3]) > now:
+                    return RotationClaim(status="in_progress", session=sess, record=existing_rec)
             lease_exp = now + timedelta(seconds=lease_ttl_seconds)
+            rec = resolve_rotation_operation(
+                existing_rec,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                started_at=now,
+                lease_expires_at=lease_exp,
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
+            )
             if rot is None:
                 try:
                     async with db.begin_nested():
@@ -687,12 +796,18 @@ class AsyncSQLAlchemyStorage:
                             tr.insert().values(
                                 namespace=self.namespace,
                                 session_id=session_id,
-                                owner=owner,
-                                old_refresh_digest=old_refresh_digest,
+                                owner=rec.owner,
+                                old_refresh_digest=rec.old_refresh_digest,
                                 started_at=now,
                                 lease_expires_at=lease_exp,
                                 completed=False,
                                 completed_version=None,
+                                operation_id=rec.operation_id,
+                                source_generation=rec.source_generation,
+                                protocol_version=rec.protocol_version,
+                                binding_key_id=rec.binding_key_id,
+                                operation_status=rec.operation_status,
+                                attempts=rec.attempts,
                             )
                         )
                 except self._sa.exc.IntegrityError:
@@ -702,24 +817,21 @@ class AsyncSQLAlchemyStorage:
                     tr.update()
                     .where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
                     .values(
-                        owner=owner,
-                        old_refresh_digest=old_refresh_digest,
+                        owner=rec.owner,
+                        old_refresh_digest=rec.old_refresh_digest,
                         started_at=now,
                         lease_expires_at=lease_exp,
                         completed=False,
                         completed_version=None,
+                        operation_id=rec.operation_id,
+                        source_generation=rec.source_generation,
+                        protocol_version=rec.protocol_version,
+                        binding_key_id=rec.binding_key_id,
+                        operation_status=rec.operation_status,
+                        attempts=rec.attempts,
                     )
                 )
-            return RotationClaim(
-                status="acquired",
-                session=sess,
-                record=RotationRecord(
-                    owner=owner,
-                    old_refresh_digest=old_refresh_digest,
-                    started_at=now,
-                    lease_expires_at=lease_exp,
-                ),
-            )
+            return RotationClaim(status="acquired", session=sess, record=rec)
 
     async def complete_rotation(
         self,
@@ -738,10 +850,20 @@ class AsyncSQLAlchemyStorage:
             else None
         )
         async with self._session() as db:
+            sres = await db.execute(
+                self._sa.select(ts.c.refresh_digest)
+                .where(ts.c.namespace == self.namespace, ts.c.session_id == session_id)
+                .with_for_update()
+            )
+            srow = sres.first()
+            if srow is None or srow[0] != old_refresh_digest:
+                return False
             rres = await db.execute(
                 self._sa.select(
                     tr.c.owner, tr.c.old_refresh_digest, tr.c.lease_expires_at, tr.c.completed
-                ).where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
+                )
+                .where(tr.c.namespace == self.namespace, tr.c.session_id == session_id)
+                .with_for_update()
             )
             rot = rres.first()
             if (

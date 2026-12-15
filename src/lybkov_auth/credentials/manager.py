@@ -38,6 +38,8 @@ def apply_state_to_config(config: AuthConfig, state: RegistrationState) -> AuthC
         updates["client_secret"] = state.client_secret
     if state.approved_scopes:
         updates["scopes"] = state.approved_scopes
+    if state.instance_private_jwk is not None:
+        updates["instance_private_jwk"] = state.instance_private_jwk
     if not updates:
         return config
     return replace(config, **updates)

@@ -24,6 +24,12 @@ class RotationRecord:
     lease_expires_at: datetime
     completed: bool = False
     completed_version: int | None = None
+    operation_id: str | None = None
+    source_generation: int = 1
+    protocol_version: str = "1.0"
+    binding_key_id: str | None = None
+    operation_status: str = "pending"
+    attempts: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +93,8 @@ class AsyncBackChannelOperationStore(Protocol):
 
 
 class SessionStore(Protocol):
+    supports_durable_refresh_recovery: bool
+
     def create(self, session: LocalSession) -> None: ...
 
     def get(self, session_id: str) -> LocalSession | None: ...
@@ -104,6 +112,10 @@ class SessionStore(Protocol):
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim: ...
 
     def complete_rotation(
@@ -119,6 +131,8 @@ class SessionStore(Protocol):
 
 
 class AsyncSessionStore(Protocol):
+    supports_durable_refresh_recovery: bool
+
     async def create(self, session: LocalSession) -> None: ...
 
     async def get(self, session_id: str) -> LocalSession | None: ...
@@ -136,6 +150,10 @@ class AsyncSessionStore(Protocol):
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim: ...
 
     async def complete_rotation(
@@ -158,6 +176,57 @@ class DistributedLock(Protocol):
 
 class AsyncDistributedLock(Protocol):
     async def acquire(self, key: str, owner: str, ttl_seconds: float) -> bool: ...
+
+    async def release(self, key: str, owner: str) -> bool: ...
+
+
+def resolve_rotation_operation(
+    existing: RotationRecord | None,
+    *,
+    owner: str,
+    old_refresh_digest: str,
+    started_at: datetime,
+    lease_expires_at: datetime,
+    operation_id: str | None = None,
+    source_generation: int = 1,
+    protocol_version: str = "1.0",
+    binding_key_id: str | None = None,
+) -> RotationRecord:
+    """Create a RotationRecord, preserving operation_id across crashed/expired leases."""
+    if (
+        existing is not None
+        and not existing.completed
+        and existing.old_refresh_digest == old_refresh_digest
+        and existing.operation_id is not None
+    ):
+        return RotationRecord(
+            owner=owner,
+            old_refresh_digest=old_refresh_digest,
+            started_at=started_at,
+            lease_expires_at=lease_expires_at,
+            completed=False,
+            completed_version=None,
+            operation_id=existing.operation_id,
+            source_generation=existing.source_generation,
+            protocol_version=existing.protocol_version,
+            binding_key_id=binding_key_id or existing.binding_key_id,
+            operation_status="in_flight",
+            attempts=existing.attempts + 1,
+        )
+    return RotationRecord(
+        owner=owner,
+        old_refresh_digest=old_refresh_digest,
+        started_at=started_at,
+        lease_expires_at=lease_expires_at,
+        completed=False,
+        completed_version=None,
+        operation_id=operation_id,
+        source_generation=source_generation,
+        protocol_version=protocol_version,
+        binding_key_id=binding_key_id,
+        operation_status="in_flight" if operation_id is not None else "pending",
+        attempts=1,
+    )
 
     async def release(self, key: str, owner: str) -> bool: ...
 

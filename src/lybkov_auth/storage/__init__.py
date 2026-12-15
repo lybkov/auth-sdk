@@ -7,7 +7,7 @@ from ._redis_client import (
     SyncRedisClient,
 )
 from .django_orm import DjangoORMStorage
-from .file import FileCredentialsStore, FileRegistrationStore
+from .file import FileCredentialsStore, FileRegistrationStore, FileSessionStore
 from .interfaces import (
     AsyncBackChannelOperationStore,
     AsyncDataDeletionStore,
@@ -99,6 +99,7 @@ __all__ = [
     "DjangoORMStorage",
     "FileCredentialsStore",
     "FileRegistrationStore",
+    "FileSessionStore",
     "InMemoryBackChannelStore",
     "InMemoryCredentialsStore",
     "InMemoryDataDeletionStore",

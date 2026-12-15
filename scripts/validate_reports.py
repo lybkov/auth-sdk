@@ -101,6 +101,10 @@ def validate_test_matrix(
                 f"{matrix_path.name} ({row_id}): commit mismatch {commit!r} != {expected_commit!r}"
             )
 
+        if "::" in node_id and node_id.split("::", 1)[0] != test_file:
+            raise ValueError(
+                f"{matrix_path.name} ({row_id}): test_file {test_file!r} != node_id file {node_id!r}"
+            )
         if node_id not in junit_results:
             raise ValueError(
                 f"{matrix_path.name} ({row_id}): test node ID not found in JUnit XML: {node_id}"
@@ -180,6 +184,16 @@ def validate_non_pytest_evidence(reports_root: Path, *, expected_commit: str) ->
         )
     if ci_data.get("conclusion") != "success":
         raise ValueError(f"CI run is not successful: {ci_data.get('conclusion')!r}")
+    jobs = ci_data.get("jobs")
+    if not isinstance(jobs, list) or not jobs:
+        raise ValueError("CI evidence missing jobs list")
+    for job in jobs:
+        if not isinstance(job, dict) or job.get("conclusion") != "success":
+            raise ValueError(f"CI job not successful: {job!r}")
+    if ci_data.get("real_auth_deployed") is not True or not ci_data.get("auth_commit_sha"):
+        raise ValueError("CI evidence does not confirm real Auth deployment at exact commit")
+    if ci_data.get("refresh_recovery_verified") is not True:
+        raise ValueError("CI evidence does not confirm Refresh Recovery verification")
 
 
 def main() -> int:
@@ -204,7 +218,10 @@ def main() -> int:
         ("M5_1_REGRESSION_MATRIX.md", "m5_1_tests"),
         ("M6_TEST_MATRIX.md", "m6_tests"),
         ("M6_1_TEST_MATRIX.md", "m6_1_tests"),
+        ("M6_3_TEST_MATRIX.md", "m6_3_tests"),
     ):
+        if reg_key not in registry:
+            continue
         validate_test_matrix(
             args.reports_dir / fname,
             expected_registry=registry[reg_key],
@@ -219,7 +236,10 @@ def main() -> int:
         ("M5_1_ACCEPTANCE_MATRIX.md", "m5_1_acceptance"),
         ("M6_ACCEPTANCE_MATRIX.md", "m6_acceptance"),
         ("M6_1_ACCEPTANCE_MATRIX.md", "m6_1_acceptance"),
+        ("M6_3_ACCEPTANCE_MATRIX.md", "m6_3_acceptance"),
     ):
+        if reg_key not in registry:
+            continue
         validate_acceptance_matrix(
             args.reports_dir / fname, expected_registry=registry[reg_key]
         )

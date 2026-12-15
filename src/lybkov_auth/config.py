@@ -6,7 +6,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from .exceptions import ConfigurationError
@@ -121,6 +121,11 @@ class AuthConfig:
     refresh_lock_ttl_seconds: float = 10.0
     refresh_lock_wait_seconds: float = 5.0
     refresh_lock_poll_seconds: float = 0.05
+    refresh_recovery_enabled: bool = True
+    refresh_recovery_max_attempts: int = 3
+    refresh_recovery_backoff_base_seconds: float = 0.05
+    refresh_recovery_backoff_max_seconds: float = 1.0
+    instance_private_jwk: Mapping[str, Any] | None = field(default=None, repr=False)
     cookie_name: str = "lybkov_auth_session"
     csrf_cookie_name: str = "lybkov_auth_csrf"
     csrf_header_name: str = "X-CSRF-Token"
@@ -139,7 +144,7 @@ class AuthConfig:
     read_timeout: float = 5.0
     write_timeout: float = 5.0
     pool_timeout: float = 2.0
-    user_agent: str = "lybkov-auth/0.2.1"
+    user_agent: str = "lybkov-auth/0.3.0"
     _allowed_algorithms: tuple[str, ...] = field(default=("RS256",), repr=False)
 
     def __post_init__(self) -> None:

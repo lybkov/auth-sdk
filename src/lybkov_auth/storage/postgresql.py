@@ -15,7 +15,12 @@ from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
 from .crypto import StorageCipher
-from .interfaces import RotationClaim, RotationRecord, refresh_token_digest
+from .interfaces import (
+    RotationClaim,
+    RotationRecord,
+    refresh_token_digest,
+    resolve_rotation_operation,
+)
 
 SCHEMA_VERSION = 1
 
@@ -53,8 +58,20 @@ CREATE TABLE IF NOT EXISTS lybkov_auth_rotations (
     lease_expires_at TIMESTAMPTZ NOT NULL,
     completed BOOLEAN NOT NULL DEFAULT FALSE,
     completed_version INTEGER,
+    operation_id TEXT,
+    source_generation INTEGER NOT NULL DEFAULT 1,
+    protocol_version TEXT NOT NULL DEFAULT '1.0',
+    binding_key_id TEXT,
+    operation_status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (namespace, session_id)
 );
+ALTER TABLE lybkov_auth_rotations ADD COLUMN IF NOT EXISTS operation_id TEXT;
+ALTER TABLE lybkov_auth_rotations ADD COLUMN IF NOT EXISTS source_generation INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE lybkov_auth_rotations ADD COLUMN IF NOT EXISTS protocol_version TEXT NOT NULL DEFAULT '1.0';
+ALTER TABLE lybkov_auth_rotations ADD COLUMN IF NOT EXISTS binding_key_id TEXT;
+ALTER TABLE lybkov_auth_rotations ADD COLUMN IF NOT EXISTS operation_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE lybkov_auth_rotations ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS lybkov_auth_pending (
     namespace TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -94,6 +111,8 @@ CREATE TABLE IF NOT EXISTS lybkov_auth_locks (
 
 class PostgreSQLStorage:
     """Synchronous PostgreSQL storage adapter. Never closes an externally supplied pool."""
+
+    supports_durable_refresh_recovery = True
 
     def __init__(
         self,
@@ -351,6 +370,10 @@ class PostgreSQLStorage:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         now = utcnow()
         with self._tx() as conn:
@@ -370,44 +393,84 @@ class PostgreSQLStorage:
                 return RotationClaim(status="completed", session=sess)
             rot = conn.execute(
                 """
-                SELECT owner, old_refresh_digest, started_at, lease_expires_at, completed
+                SELECT owner, old_refresh_digest, started_at, lease_expires_at, completed,
+                       completed_version, operation_id, source_generation, protocol_version,
+                       binding_key_id, operation_status, attempts
                 FROM lybkov_auth_rotations
                 WHERE namespace = %s AND session_id = %s
                 FOR UPDATE
                 """,
                 (self.namespace, session_id),
             ).fetchone()
+            existing_rec: RotationRecord | None = None
             if rot is not None:
-                if bool(rot[4]) and rot[1] == old_refresh_digest:
-                    return RotationClaim(status="completed", session=sess)
-                if not bool(rot[4]) and rot[3] > now:
-                    return RotationClaim(status="in_progress", session=sess)
+                existing_rec = RotationRecord(
+                    owner=str(rot[0]),
+                    old_refresh_digest=str(rot[1]),
+                    started_at=rot[2],
+                    lease_expires_at=rot[3],
+                    completed=bool(rot[4]),
+                    completed_version=int(rot[5]) if rot[5] is not None else None,
+                    operation_id=str(rot[6]) if rot[6] is not None else None,
+                    source_generation=int(rot[7] or 1),
+                    protocol_version=str(rot[8] or "1.0"),
+                    binding_key_id=str(rot[9]) if rot[9] is not None else None,
+                    operation_status=str(rot[10] or "pending"),
+                    attempts=int(rot[11] or 0),
+                )
+                if existing_rec.completed and existing_rec.old_refresh_digest == old_refresh_digest:
+                    return RotationClaim(status="completed", session=sess, record=existing_rec)
+                if not existing_rec.completed and rot[3] > now:
+                    return RotationClaim(status="in_progress", session=sess, record=existing_rec)
             lease_exp = now + timedelta(seconds=lease_ttl_seconds)
+            rec = resolve_rotation_operation(
+                existing_rec,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                started_at=now,
+                lease_expires_at=lease_exp,
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
+            )
             conn.execute(
                 """
                 INSERT INTO lybkov_auth_rotations
-                    (namespace, session_id, owner, old_refresh_digest, started_at, lease_expires_at, completed, completed_version)
-                VALUES (%s, %s, %s, %s, %s, %s, FALSE, NULL)
+                    (namespace, session_id, owner, old_refresh_digest, started_at, lease_expires_at,
+                     completed, completed_version, operation_id, source_generation, protocol_version,
+                     binding_key_id, operation_status, attempts)
+                VALUES (%s, %s, %s, %s, %s, %s, FALSE, NULL, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (namespace, session_id) DO UPDATE SET
                     owner = EXCLUDED.owner,
                     old_refresh_digest = EXCLUDED.old_refresh_digest,
                     started_at = EXCLUDED.started_at,
                     lease_expires_at = EXCLUDED.lease_expires_at,
                     completed = FALSE,
-                    completed_version = NULL
+                    completed_version = NULL,
+                    operation_id = EXCLUDED.operation_id,
+                    source_generation = EXCLUDED.source_generation,
+                    protocol_version = EXCLUDED.protocol_version,
+                    binding_key_id = EXCLUDED.binding_key_id,
+                    operation_status = EXCLUDED.operation_status,
+                    attempts = EXCLUDED.attempts
                 """,
-                (self.namespace, session_id, owner, old_refresh_digest, now, lease_exp),
-            )
-            return RotationClaim(
-                status="acquired",
-                session=sess,
-                record=RotationRecord(
-                    owner=owner,
-                    old_refresh_digest=old_refresh_digest,
-                    started_at=now,
-                    lease_expires_at=lease_exp,
+                (
+                    self.namespace,
+                    session_id,
+                    rec.owner,
+                    rec.old_refresh_digest,
+                    now,
+                    lease_exp,
+                    rec.operation_id,
+                    rec.source_generation,
+                    rec.protocol_version,
+                    rec.binding_key_id,
+                    rec.operation_status,
+                    rec.attempts,
                 ),
             )
+            return RotationClaim(status="acquired", session=sess, record=rec)
 
     def complete_rotation(
         self,
@@ -424,6 +487,17 @@ class PostgreSQLStorage:
             else None
         )
         with self._tx() as conn:
+            srow = conn.execute(
+                """
+                SELECT refresh_digest
+                FROM lybkov_auth_sessions
+                WHERE namespace = %s AND session_id = %s
+                FOR UPDATE
+                """,
+                (self.namespace, session_id),
+            ).fetchone()
+            if srow is None or srow[0] != old_refresh_digest:
+                return False
             rot = conn.execute(
                 """
                 SELECT owner, old_refresh_digest, lease_expires_at, completed
@@ -602,6 +676,8 @@ class PostgreSQLStorage:
 
 class AsyncPostgreSQLStorage:
     """Asynchronous PostgreSQL storage adapter via psycopg 3 AsyncConnectionPool."""
+
+    supports_durable_refresh_recovery = True
 
     def __init__(
         self,
@@ -788,6 +864,10 @@ class AsyncPostgreSQLStorage:
         owner: str,
         old_refresh_digest: str,
         lease_ttl_seconds: float,
+        operation_id: str | None = None,
+        source_generation: int = 1,
+        protocol_version: str = "1.0",
+        binding_key_id: str | None = None,
     ) -> RotationClaim:
         now = utcnow()
         async with self._tx() as conn:
@@ -808,7 +888,9 @@ class AsyncPostgreSQLStorage:
                 return RotationClaim(status="completed", session=sess)
             rcur = await conn.execute(
                 """
-                SELECT owner, old_refresh_digest, started_at, lease_expires_at, completed
+                SELECT owner, old_refresh_digest, started_at, lease_expires_at, completed,
+                       completed_version, operation_id, source_generation, protocol_version,
+                       binding_key_id, operation_status, attempts
                 FROM lybkov_auth_rotations
                 WHERE namespace = %s AND session_id = %s
                 FOR UPDATE
@@ -816,37 +898,75 @@ class AsyncPostgreSQLStorage:
                 (self.namespace, session_id),
             )
             rot = await rcur.fetchone()
+            existing_rec: RotationRecord | None = None
             if rot is not None:
-                if bool(rot[4]) and rot[1] == old_refresh_digest:
-                    return RotationClaim(status="completed", session=sess)
-                if not bool(rot[4]) and rot[3] > now:
-                    return RotationClaim(status="in_progress", session=sess)
+                existing_rec = RotationRecord(
+                    owner=str(rot[0]),
+                    old_refresh_digest=str(rot[1]),
+                    started_at=rot[2],
+                    lease_expires_at=rot[3],
+                    completed=bool(rot[4]),
+                    completed_version=int(rot[5]) if rot[5] is not None else None,
+                    operation_id=str(rot[6]) if rot[6] is not None else None,
+                    source_generation=int(rot[7] or 1),
+                    protocol_version=str(rot[8] or "1.0"),
+                    binding_key_id=str(rot[9]) if rot[9] is not None else None,
+                    operation_status=str(rot[10] or "pending"),
+                    attempts=int(rot[11] or 0),
+                )
+                if existing_rec.completed and existing_rec.old_refresh_digest == old_refresh_digest:
+                    return RotationClaim(status="completed", session=sess, record=existing_rec)
+                if not existing_rec.completed and rot[3] > now:
+                    return RotationClaim(status="in_progress", session=sess, record=existing_rec)
             lease_exp = now + timedelta(seconds=lease_ttl_seconds)
+            rec = resolve_rotation_operation(
+                existing_rec,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                started_at=now,
+                lease_expires_at=lease_exp,
+                operation_id=operation_id,
+                source_generation=source_generation,
+                protocol_version=protocol_version,
+                binding_key_id=binding_key_id,
+            )
             await conn.execute(
                 """
                 INSERT INTO lybkov_auth_rotations
-                    (namespace, session_id, owner, old_refresh_digest, started_at, lease_expires_at, completed, completed_version)
-                VALUES (%s, %s, %s, %s, %s, %s, FALSE, NULL)
+                    (namespace, session_id, owner, old_refresh_digest, started_at, lease_expires_at,
+                     completed, completed_version, operation_id, source_generation, protocol_version,
+                     binding_key_id, operation_status, attempts)
+                VALUES (%s, %s, %s, %s, %s, %s, FALSE, NULL, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (namespace, session_id) DO UPDATE SET
                     owner = EXCLUDED.owner,
                     old_refresh_digest = EXCLUDED.old_refresh_digest,
                     started_at = EXCLUDED.started_at,
                     lease_expires_at = EXCLUDED.lease_expires_at,
                     completed = FALSE,
-                    completed_version = NULL
+                    completed_version = NULL,
+                    operation_id = EXCLUDED.operation_id,
+                    source_generation = EXCLUDED.source_generation,
+                    protocol_version = EXCLUDED.protocol_version,
+                    binding_key_id = EXCLUDED.binding_key_id,
+                    operation_status = EXCLUDED.operation_status,
+                    attempts = EXCLUDED.attempts
                 """,
-                (self.namespace, session_id, owner, old_refresh_digest, now, lease_exp),
-            )
-            return RotationClaim(
-                status="acquired",
-                session=sess,
-                record=RotationRecord(
-                    owner=owner,
-                    old_refresh_digest=old_refresh_digest,
-                    started_at=now,
-                    lease_expires_at=lease_exp,
+                (
+                    self.namespace,
+                    session_id,
+                    rec.owner,
+                    rec.old_refresh_digest,
+                    now,
+                    lease_exp,
+                    rec.operation_id,
+                    rec.source_generation,
+                    rec.protocol_version,
+                    rec.binding_key_id,
+                    rec.operation_status,
+                    rec.attempts,
                 ),
             )
+            return RotationClaim(status="acquired", session=sess, record=rec)
 
     async def complete_rotation(
         self,
@@ -863,6 +983,18 @@ class AsyncPostgreSQLStorage:
             else None
         )
         async with self._tx() as conn:
+            scur = await conn.execute(
+                """
+                SELECT refresh_digest
+                FROM lybkov_auth_sessions
+                WHERE namespace = %s AND session_id = %s
+                FOR UPDATE
+                """,
+                (self.namespace, session_id),
+            )
+            srow = await scur.fetchone()
+            if srow is None or srow[0] != old_refresh_digest:
+                return False
             rcur = await conn.execute(
                 """
                 SELECT owner, old_refresh_digest, lease_expires_at, completed

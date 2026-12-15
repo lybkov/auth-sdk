@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (2026-12-15)
+
+- **Refresh Recovery 1.0 (Integration Contract 1.4):** Automatic idempotent refresh token recovery across process crashes (`SIGKILL` / `os._exit`), timeouts, and HTTP `429`/`5xx` using `Idempotency-Key` and single-use `X-Refresh-Recovery-Proof` (`Ed25519` / `HS256`).
+- **Storage Durability & Fencing:** Added `FileSessionStore` and extended `RedisSessionStore`, `PostgreSQLStorage`, `SQLiteStorage`, `DjangoORMStorage`, and `SQLAlchemyStorage` (Sync & Async) with persistent `operation_id` preservation across expired leases and deadlock-free `sessions -> rotations` lock ordering; `InMemorySessionStore` explicitly marks `supports_durable_refresh_recovery = False` by default.
+- **M6.2 Stabilization:** Pinned real Auth M6.3 deployment in CI, expanded `validate_reports.py` negative checks, and verified end-to-end crash recovery against live Auth M6.3 + PostgreSQL + Redis.
+
 ## 0.2.1 (2026-12-15)
 
 - **NET-01:** Unified monotonic wall-clock deadline across DNS resolution, TCP connect, TLS handshake, headers, and streaming body (`<= 1.5s` for Access Validation), with non-blocking async DNS and bounded DNS worker pool.
