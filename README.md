@@ -20,7 +20,7 @@ pip install "lybkov-auth[all] @ git+ssh://git@github.com/lybkov/auth-sdk.git@<co
 from lybkov_auth import AuthClient, AuthConfig, FileSessionStore, SecretValue
 
 config = AuthConfig(
-    issuer="https://auth.lybkov.ru",
+    issuer="https://auth.lybkov.ru",  # gitleaks:allow
     application_slug="example-app",
     application_name="Example App",
     application_url="https://example.lybkov.ru",
