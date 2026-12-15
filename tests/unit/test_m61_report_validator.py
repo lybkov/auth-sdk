@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from scripts.validate_reports import load_junit_results, validate_test_matrix
 
 
