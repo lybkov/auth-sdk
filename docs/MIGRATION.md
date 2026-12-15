@@ -1,0 +1,46 @@
+# Миграция с `auth-sdk` на `lybkov-auth`
+
+Новая библиотека полностью совместима со схемой хранения `auth-sdk` (`0.3.0`) и не требует повторной регистрации приложений или принудительного завершения действующих сессий.
+
+## 1. Миграция файла credentials (`FileRegistrationStore` → `FileCredentialsStore`)
+
+```python
+from lybkov_auth import migrate_credentials_file
+
+result = migrate_credentials_file(
+    "/var/lib/app/auth_registration.json",
+    "/var/lib/app/lybkov_credentials.json",
+)
+print(result.status)  # "migrated" или "already_migrated"
+```
+
+- Операция атомарна (`0o600`, `fsync`, `os.replace`) и идемпотентна.
+- Исходный файл **не удаляется**; целевой файл верифицируется чтением сразу после записи.
+
+## 2. Миграция действующих сессий Redis
+
+```python
+from lybkov_auth import AuthConfig, SecretValue, migrate_redis_sessions
+
+cfg = AuthConfig(
+    issuer="https://auth.lybkov.ru",
+    client_id="existing-client-id",
+    client_secret=SecretValue("existing-client-secret"),
+)
+res = migrate_redis_sessions(
+    "redis://:password@127.0.0.1:6379/0",
+    source_config=cfg,
+    source_prefix="auth_sdk:v1",
+    target_prefix="lybkov_auth:v1",
+)
+print(res.migrated_sessions, res.skipped_sessions)
+```
+
+## 3. Соответствие импортов
+
+| Старый `auth_sdk` | Новый `lybkov_auth` |
+|---|---|
+| `AuthSDK` / `AsyncAuthSDK` | `AuthClient` / `AsyncAuthClient` |
+| `FileRegistrationStore` | `FileCredentialsStore` |
+| `AuthSDKError` | `AuthError` |
+| `AuthorizationError` | `PermissionDeniedError` |

@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Create virtual environment and install dependencies
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+          .venv/bin/pip check
+
+      - name: Run Ruff
+        run: .venv/bin/ruff check src tests examples
+
+      - name: Run mypy strict
+        run: .venv/bin/mypy --strict src/lybkov_auth
+
+      - name: Run unit tests
+        run: .venv/bin/pytest tests/unit -ra
+
+      - name: Run Redis integration tests
+        env:
+          LYBKOV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: .venv/bin/pytest tests/integration -k redis -ra
+
+      - name: Build wheel and sdist
+        if: matrix.python-version == '3.11'
+        run: .venv/bin/python -m build
+
+      - name: Verify clean wheel and sdist installation
+        if: matrix.python-version == '3.11'
+        run: |
+          uv venv /tmp/verify-whl
+          uv pip install --python /tmp/verify-whl/bin/python dist/lybkov_auth-*.whl
+          /tmp/verify-whl/bin/python -c "import lybkov_auth; print(lybkov_auth.__version__)"
+          uv venv /tmp/verify-sdist
+          uv pip install --python /tmp/verify-sdist/bin/python dist/lybkov_auth-*.tar.gz
+          /tmp/verify-sdist/bin/python -c "import lybkov_auth; print(lybkov_auth.__version__)"
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,489 @@
+"""Server-side session management, CSRF, fixation protection, and coordinated refresh."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import secrets
+import time
+from contextlib import suppress
+from datetime import datetime, timedelta
+
+from ..config import AuthConfig
+from ..exceptions import (
+    AuthenticationError,
+    AuthUnavailableError,
+    CSRFError,
+    OAuthFlowError,
+    RateLimitError,
+    SessionExpiredError,
+    SessionNotFoundError,
+    SessionRotationConflictError,
+)
+from ..models.common import utcnow
+from ..models.session import CookieSpec, LocalSession
+from ..models.tokens import OAuthTokens
+from ..models.user import AccessDecision, UserContext
+from ..oauth.client import AsyncOAuthClient, OAuthClient
+from ..permissions.access import AccessValidator, AsyncAccessValidator
+from ..storage.interfaces import AsyncSessionStore, SessionStore, refresh_token_digest
+
+ACCESS_REFRESH_SKEW_SECONDS = 5.0
+
+
+def _new_id() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def _absolute_expiry(config: AuthConfig, user: UserContext, now: datetime) -> datetime:
+    if user.session_expires_at is None:
+        raise AuthenticationError("Central session expiry is missing")
+    if user.session_expires_at.tzinfo is None:
+        raise AuthenticationError("Central session expiry must be timezone-aware")
+    if user.session_expires_at <= now:
+        raise SessionExpiredError("Central session already expired")
+    return min(
+        now + timedelta(seconds=config.local_session_ttl_seconds),
+        user.session_expires_at,
+    )
+
+
+def _build_session(
+    config: AuthConfig,
+    tokens: OAuthTokens,
+    user: UserContext,
+    *,
+    now: datetime | None = None,
+) -> LocalSession:
+    moment = now or utcnow()
+    expires = _absolute_expiry(config, user, moment)
+    return LocalSession(
+        id=_new_id(),
+        csrf_token=_new_id(),
+        user=user,
+        tokens=tokens,
+        created_at=moment,
+        expires_at=expires,
+        version=1,
+    )
+
+
+def _access_needs_refresh(session: LocalSession, now: datetime | None = None) -> bool:
+    moment = now or utcnow()
+    return session.tokens.expires_at <= moment + timedelta(seconds=ACCESS_REFRESH_SKEW_SECONDS)
+
+
+def _build_cookies(config: AuthConfig, session: LocalSession) -> tuple[CookieSpec, CookieSpec]:
+    max_age = max(1, int((session.expires_at - utcnow()).total_seconds()))
+    session_cookie = CookieSpec(
+        name=config.cookie_name,
+        value=session.id,
+        max_age=max_age,
+        secure=config.cookie_secure,
+        httponly=True,
+        samesite=config.cookie_samesite,
+        path=config.cookie_path,
+        domain=config.cookie_domain,
+    )
+    csrf_cookie = CookieSpec(
+        name=config.csrf_cookie_name,
+        value=session.csrf_token,
+        max_age=max_age,
+        secure=config.cookie_secure,
+        httponly=False,
+        samesite=config.cookie_samesite,
+        path=config.cookie_path,
+        domain=config.cookie_domain,
+    )
+    return session_cookie, csrf_cookie
+
+
+def _verify_csrf(session: LocalSession, presented: str | None) -> None:
+    if not presented or not hmac.compare_digest(session.csrf_token, presented):
+        raise CSRFError("CSRF token missing or invalid")
+
+
+def _with_user(session: LocalSession, user: UserContext) -> LocalSession:
+    expires = session.expires_at
+    if user.session_expires_at is not None:
+        expires = min(expires, user.session_expires_at)
+    merged_user = user.with_profile(session.user)
+    return LocalSession(
+        id=session.id,
+        csrf_token=session.csrf_token,
+        user=merged_user,
+        tokens=session.tokens,
+        created_at=session.created_at,
+        expires_at=expires,
+        version=session.version + 1,
+    )
+
+
+def _with_tokens(config: AuthConfig, session: LocalSession, tokens: OAuthTokens) -> LocalSession:
+    merged_tokens = OAuthTokens(
+        access_token=tokens.access_token,
+        token_type=tokens.token_type,
+        expires_in=tokens.expires_in,
+        refresh_token=tokens.refresh_token or session.tokens.refresh_token,
+        scopes=tokens.scopes or session.tokens.scopes,
+        id_token=tokens.id_token or session.tokens.id_token,
+        obtained_at=tokens.obtained_at,
+    )
+    expires = session.expires_at
+    if session.user.session_expires_at is not None:
+        expires = min(expires, session.user.session_expires_at)
+    return LocalSession(
+        id=session.id,
+        csrf_token=session.csrf_token,
+        user=session.user,
+        tokens=merged_tokens,
+        created_at=session.created_at,
+        expires_at=expires,
+        version=session.version + 1,
+    )
+
+
+class SessionManager:
+    """Synchronous server-side Session Manager with coordinated Refresh Token Rotation."""
+
+    def __init__(
+        self,
+        config: AuthConfig,
+        store: SessionStore,
+        validator: AccessValidator,
+        oauth: OAuthClient,
+    ) -> None:
+        self.config = config
+        self._store = store
+        self._validator = validator
+        self._oauth = oauth
+
+    def update_config(self, config: AuthConfig) -> None:
+        self.config = config
+
+    def create_session(
+        self,
+        tokens: OAuthTokens,
+        user: UserContext | None = None,
+    ) -> LocalSession:
+        resolved_user = user
+        if resolved_user is None or resolved_user.session_expires_at is None:
+            decision = self._validator.require(tokens.access_token)
+            assert decision.user is not None
+            resolved_user = (
+                decision.user.with_profile(resolved_user)
+                if resolved_user is not None
+                else decision.user
+            )
+        session = _build_session(self.config, tokens, resolved_user)
+        self._store.create(session)
+        return session
+
+    def get_session(self, session_id: str) -> LocalSession:
+        session = self._store.get(session_id)
+        if session is None:
+            raise SessionNotFoundError("Session not found")
+        if session.is_expired():
+            self._store.delete(session_id)
+            raise SessionExpiredError("Session expired")
+        return session
+
+    def cookies(self, session: LocalSession) -> tuple[CookieSpec, CookieSpec]:
+        return _build_cookies(self.config, session)
+
+    def _coordinate_refresh(self, session: LocalSession) -> LocalSession:
+        if not session.tokens.refresh_token:
+            raise SessionExpiredError("Access token expired and no refresh token is available")
+        old_digest = refresh_token_digest(session.tokens.refresh_token)
+        owner = _new_id()
+        deadline = time.monotonic() + self.config.refresh_lock_wait_seconds
+
+        while True:
+            claim = self._store.begin_rotation(
+                session.id,
+                owner=owner,
+                old_refresh_digest=old_digest,
+                lease_ttl_seconds=self.config.refresh_lock_ttl_seconds,
+            )
+            if claim.status == "missing":
+                raise SessionNotFoundError("Session missing during refresh")
+            if claim.status in ("completed", "stale") and claim.session is not None:
+                return claim.session
+            if claim.status == "acquired":
+                current = claim.session or session
+                assert current.tokens.refresh_token is not None
+                try:
+                    new_tokens = self._oauth.refresh_tokens(current.tokens.refresh_token)
+                except OAuthFlowError:
+                    self._store.abandon_rotation(current.id, owner=owner)
+                    self._store.delete(current.id)
+                    raise SessionExpiredError("Refresh token rejected or revoked") from None
+                except (AuthUnavailableError, RateLimitError):
+                    self._store.abandon_rotation(current.id, owner=owner)
+                    raise
+                updated = _with_tokens(self.config, current, new_tokens)
+                ok = self._store.complete_rotation(
+                    current.id,
+                    owner=owner,
+                    old_refresh_digest=old_digest,
+                    updated=updated,
+                )
+                if not ok:
+                    latest = self._store.get(current.id)
+                    if latest is not None and latest.version > current.version:
+                        return latest
+                    raise SessionRotationConflictError("Failed to commit token rotation")
+                return updated
+            if time.monotonic() >= deadline:
+                raise SessionRotationConflictError("Timed out waiting for concurrent token refresh")
+            time.sleep(self.config.refresh_lock_poll_seconds)
+
+    def authenticate(
+        self,
+        session_id: str,
+        *,
+        required_scopes: tuple[str, ...] = (),
+        required_permissions: tuple[str, ...] = (),
+        required_roles: tuple[str, ...] = (),
+        csrf_token: str | None = None,
+        verify_csrf: bool = False,
+    ) -> tuple[LocalSession, AccessDecision]:
+        session = self.get_session(session_id)
+        if verify_csrf:
+            _verify_csrf(session, csrf_token)
+
+        refreshed = False
+        if _access_needs_refresh(session) and session.tokens.refresh_token:
+            session = self._coordinate_refresh(session)
+            refreshed = True
+
+        try:
+            decision = self._validator.require(
+                session.tokens.access_token,
+                required_scopes=required_scopes,
+                required_permissions=required_permissions,
+                required_roles=required_roles,
+            )
+        except AuthenticationError:
+            if refreshed or not session.tokens.refresh_token:
+                self._store.delete(session.id)
+                raise
+            session = self._coordinate_refresh(session)
+            try:
+                decision = self._validator.require(
+                    session.tokens.access_token,
+                    required_scopes=required_scopes,
+                    required_permissions=required_permissions,
+                    required_roles=required_roles,
+                )
+            except AuthenticationError:
+                self._store.delete(session.id)
+                raise
+
+        assert decision.user is not None
+        updated = _with_user(session, decision.user)
+        self._store.replace(updated, expected_version=session.version)
+        return updated, decision
+
+    def logout_local(self, session_id: str) -> None:
+        session = self._store.get(session_id)
+        if session is not None:
+            if session.tokens.refresh_token:
+                with suppress(Exception):
+                    self._oauth.revoke_token(
+                        session.tokens.refresh_token, token_type_hint="refresh_token"
+                    )
+            self._store.delete(session_id)
+
+    def logout_global(
+        self,
+        session_id: str,
+        *,
+        post_logout_redirect_uri: str | None = None,
+        state: str | None = None,
+    ) -> str:
+        session = self._store.get(session_id)
+        id_token_hint = session.tokens.id_token if session is not None else None
+        if session is not None:
+            self._store.delete(session_id)
+        return self._oauth.build_logout_url(
+            id_token_hint=id_token_hint,
+            post_logout_redirect_uri=post_logout_redirect_uri,
+            state=state,
+        )
+
+    def revoke_matching(self, subject: str | None, sid: str | None) -> int:
+        return self._store.revoke_matching(subject, sid)
+
+
+class AsyncSessionManager:
+    """Asynchronous server-side Session Manager with coordinated Refresh Token Rotation."""
+
+    def __init__(
+        self,
+        config: AuthConfig,
+        store: AsyncSessionStore,
+        validator: AsyncAccessValidator,
+        oauth: AsyncOAuthClient,
+    ) -> None:
+        self.config = config
+        self._store = store
+        self._validator = validator
+        self._oauth = oauth
+
+    def update_config(self, config: AuthConfig) -> None:
+        self.config = config
+
+    async def create_session(
+        self,
+        tokens: OAuthTokens,
+        user: UserContext | None = None,
+    ) -> LocalSession:
+        resolved_user = user
+        if resolved_user is None or resolved_user.session_expires_at is None:
+            decision = await self._validator.require(tokens.access_token)
+            assert decision.user is not None
+            resolved_user = (
+                decision.user.with_profile(resolved_user)
+                if resolved_user is not None
+                else decision.user
+            )
+        session = _build_session(self.config, tokens, resolved_user)
+        await self._store.create(session)
+        return session
+
+    async def get_session(self, session_id: str) -> LocalSession:
+        session = await self._store.get(session_id)
+        if session is None:
+            raise SessionNotFoundError("Session not found")
+        if session.is_expired():
+            await self._store.delete(session_id)
+            raise SessionExpiredError("Session expired")
+        return session
+
+    def cookies(self, session: LocalSession) -> tuple[CookieSpec, CookieSpec]:
+        return _build_cookies(self.config, session)
+
+    async def _coordinate_refresh(self, session: LocalSession) -> LocalSession:
+        if not session.tokens.refresh_token:
+            raise SessionExpiredError("Access token expired and no refresh token is available")
+        old_digest = refresh_token_digest(session.tokens.refresh_token)
+        owner = _new_id()
+        deadline = time.monotonic() + self.config.refresh_lock_wait_seconds
+
+        while True:
+            claim = await self._store.begin_rotation(
+                session.id,
+                owner=owner,
+                old_refresh_digest=old_digest,
+                lease_ttl_seconds=self.config.refresh_lock_ttl_seconds,
+            )
+            if claim.status == "missing":
+                raise SessionNotFoundError("Session missing during refresh")
+            if claim.status in ("completed", "stale") and claim.session is not None:
+                return claim.session
+            if claim.status == "acquired":
+                current = claim.session or session
+                assert current.tokens.refresh_token is not None
+                try:
+                    new_tokens = await self._oauth.refresh_tokens(current.tokens.refresh_token)
+                except OAuthFlowError:
+                    await self._store.abandon_rotation(current.id, owner=owner)
+                    await self._store.delete(current.id)
+                    raise SessionExpiredError("Refresh token rejected or revoked") from None
+                except (AuthUnavailableError, RateLimitError):
+                    await self._store.abandon_rotation(current.id, owner=owner)
+                    raise
+                updated = _with_tokens(self.config, current, new_tokens)
+                ok = await self._store.complete_rotation(
+                    current.id,
+                    owner=owner,
+                    old_refresh_digest=old_digest,
+                    updated=updated,
+                )
+                if not ok:
+                    latest = await self._store.get(current.id)
+                    if latest is not None and latest.version > current.version:
+                        return latest
+                    raise SessionRotationConflictError("Failed to commit token rotation")
+                return updated
+            if time.monotonic() >= deadline:
+                raise SessionRotationConflictError("Timed out waiting for concurrent token refresh")
+            await asyncio.sleep(self.config.refresh_lock_poll_seconds)
+
+    async def authenticate(
+        self,
+        session_id: str,
+        *,
+        required_scopes: tuple[str, ...] = (),
+        required_permissions: tuple[str, ...] = (),
+        required_roles: tuple[str, ...] = (),
+        csrf_token: str | None = None,
+        verify_csrf: bool = False,
+    ) -> tuple[LocalSession, AccessDecision]:
+        session = await self.get_session(session_id)
+        if verify_csrf:
+            _verify_csrf(session, csrf_token)
+
+        refreshed = False
+        if _access_needs_refresh(session) and session.tokens.refresh_token:
+            session = await self._coordinate_refresh(session)
+            refreshed = True
+
+        try:
+            decision = await self._validator.require(
+                session.tokens.access_token,
+                required_scopes=required_scopes,
+                required_permissions=required_permissions,
+                required_roles=required_roles,
+            )
+        except AuthenticationError:
+            if refreshed or not session.tokens.refresh_token:
+                await self._store.delete(session.id)
+                raise
+            session = await self._coordinate_refresh(session)
+            try:
+                decision = await self._validator.require(
+                    session.tokens.access_token,
+                    required_scopes=required_scopes,
+                    required_permissions=required_permissions,
+                    required_roles=required_roles,
+                )
+            except AuthenticationError:
+                await self._store.delete(session.id)
+                raise
+
+        assert decision.user is not None
+        updated = _with_user(session, decision.user)
+        await self._store.replace(updated, expected_version=session.version)
+        return updated, decision
+
+    async def logout_local(self, session_id: str) -> None:
+        session = await self._store.get(session_id)
+        if session is not None:
+            if session.tokens.refresh_token:
+                with suppress(Exception):
+                    await self._oauth.revoke_token(
+                        session.tokens.refresh_token, token_type_hint="refresh_token"
+                    )
+            await self._store.delete(session_id)
+
+    async def logout_global(
+        self,
+        session_id: str,
+        *,
+        post_logout_redirect_uri: str | None = None,
+        state: str | None = None,
+    ) -> str:
+        session = await self._store.get(session_id)
+        id_token_hint = session.tokens.id_token if session is not None else None
+        if session is not None:
+            await self._store.delete(session_id)
+        return await self._oauth.build_logout_url(
+            id_token_hint=id_token_hint,
+            post_logout_redirect_uri=post_logout_redirect_uri,
+            state=state,
+        )
+
+    async def revoke_matching(self, subject: str | None, sid: str | None) -> int:
+        return await self._store.revoke_matching(subject, sid)

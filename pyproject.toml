@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lybkov-auth"
+version = "0.1.0"
+description = "Universal Python SDK for centralized Auth integration (OAuth/OIDC, online access validation, sessions, auto-registration, data deletion, diagnostics)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.28,<1",
+  "joserfc==1.8.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8,<10",
+  "pytest-asyncio>=0.24,<2",
+  "ruff>=0.15,<1",
+  "mypy>=1.19,<2",
+  "build>=1.2,<2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lybkov_auth"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "src/lybkov_auth",
+  "docs",
+  "examples",
+  "tests",
+  "README.md",
+  "CHANGELOG.md",
+  "pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "S", "B", "UP", "RUF"]
+ignore = ["S101", "S105", "S106", "S112"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B008", "B017", "E402", "F841", "S108", "S501"]
+"examples/**" = ["B008"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+disallow_any_generics = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+show_error_codes = true
+mypy_path = "src"
+exclude = ["tests", "examples"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "integration: requires a running Auth M4.1 stack and real PostgreSQL/Redis",
+]

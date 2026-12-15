@@ -1,0 +1,491 @@
+"""In-memory storage adapters for testing and single-process development.
+
+Warning: In-memory stores are NOT safe for multi-process production deployments.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timedelta
+
+from ..exceptions import StateConflictError, StateError
+from ..models.common import utcnow
+from ..models.registration import RegistrationState
+from ..models.session import AuthorizationRequest, LocalSession
+from .interfaces import RotationClaim, RotationRecord, refresh_token_digest
+
+
+class InMemoryCredentialsStore:
+    def __init__(self, initial: RegistrationState | None = None) -> None:
+        self._state = initial
+        self._lock = threading.RLock()
+
+    def load(self) -> RegistrationState | None:
+        with self._lock:
+            return self._state
+
+    def save(self, state: RegistrationState, *, expected_version: int | None = None) -> None:
+        with self._lock:
+            prev_ver = self._state.version if self._state is not None else 0
+            if expected_version is not None and prev_ver != expected_version:
+                raise StateConflictError("credentials state version conflict")
+            state.version = prev_ver + 1
+            self._state = state
+
+    def update(
+        self, updater: Callable[[RegistrationState | None], RegistrationState]
+    ) -> RegistrationState:
+        with self._lock:
+            prev_ver = self._state.version if self._state is not None else 0
+            updated = updater(self._state)
+            updated.version = prev_ver + 1
+            self._state = updated
+            return updated
+
+
+InMemoryRegistrationStore = InMemoryCredentialsStore
+
+
+class InMemoryPendingAuthorizationStore:
+    def __init__(self) -> None:
+        self._items: dict[str, AuthorizationRequest] = {}
+        self._lock = threading.Lock()
+
+    def put(self, request: AuthorizationRequest) -> None:
+        with self._lock:
+            self._purge()
+            if request.state in self._items:
+                raise StateError("authorization state collision")
+            self._items[request.state] = request
+
+    def consume(self, state: str) -> AuthorizationRequest | None:
+        with self._lock:
+            self._purge()
+            return self._items.pop(state, None)
+
+    def _purge(self) -> None:
+        now = utcnow()
+        for key in [k for k, v in self._items.items() if v.is_expired(now)]:
+            self._items.pop(key, None)
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._purge()
+            return len(self._items)
+
+
+class AsyncInMemoryPendingAuthorizationStore:
+    def __init__(self) -> None:
+        self._items: dict[str, AuthorizationRequest] = {}
+        self._lock: asyncio.Lock | None = None
+
+    def _guard(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def put(self, request: AuthorizationRequest) -> None:
+        async with self._guard():
+            self._purge()
+            if request.state in self._items:
+                raise StateError("authorization state collision")
+            self._items[request.state] = request
+
+    async def consume(self, state: str) -> AuthorizationRequest | None:
+        async with self._guard():
+            self._purge()
+            return self._items.pop(state, None)
+
+    def _purge(self) -> None:
+        now = utcnow()
+        for key in [k for k, v in self._items.items() if v.is_expired(now)]:
+            self._items.pop(key, None)
+
+
+class InMemoryReplayGuard:
+    def __init__(self) -> None:
+        self._seen: dict[str, datetime] = {}
+        self._lock = threading.Lock()
+
+    def consume(self, jti: str, expires_at: datetime) -> bool:
+        with self._lock:
+            now = utcnow()
+            for k in [k for k, exp in self._seen.items() if exp <= now]:
+                self._seen.pop(k, None)
+            if jti in self._seen:
+                return False
+            self._seen[jti] = expires_at
+            return True
+
+
+class AsyncInMemoryReplayGuard:
+    def __init__(self) -> None:
+        self._seen: dict[str, datetime] = {}
+        self._lock: asyncio.Lock | None = None
+
+    def _guard(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def consume(self, jti: str, expires_at: datetime) -> bool:
+        async with self._guard():
+            now = utcnow()
+            for k in [k for k, exp in self._seen.items() if exp <= now]:
+                self._seen.pop(k, None)
+            if jti in self._seen:
+                return False
+            self._seen[jti] = expires_at
+            return True
+
+
+class InMemoryBackChannelStore:
+    def __init__(self) -> None:
+        self._items: dict[str, tuple[str, datetime]] = {}
+        self._lock = threading.Lock()
+
+    def begin(self, jti: str, expires_at: datetime) -> str:
+        with self._lock:
+            now = utcnow()
+            for k in [k for k, (_, exp) in self._items.items() if exp <= now]:
+                self._items.pop(k, None)
+            existing = self._items.get(jti)
+            if existing is not None and existing[1] > now:
+                return existing[0]
+            self._items[jti] = ("in_progress", expires_at)
+            return "started"
+
+    def complete(self, jti: str) -> None:
+        with self._lock:
+            expiry = self._items.get(jti, ("in_progress", utcnow()))[1]
+            self._items[jti] = ("completed", expiry)
+
+    def abandon(self, jti: str) -> None:
+        with self._lock:
+            existing = self._items.get(jti)
+            if existing is not None and existing[0] == "in_progress":
+                self._items.pop(jti, None)
+
+
+class AsyncInMemoryBackChannelStore:
+    def __init__(self) -> None:
+        self._items: dict[str, tuple[str, datetime]] = {}
+        self._lock: asyncio.Lock | None = None
+
+    def _guard(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def begin(self, jti: str, expires_at: datetime) -> str:
+        async with self._guard():
+            now = utcnow()
+            for k in [k for k, (_, exp) in self._items.items() if exp <= now]:
+                self._items.pop(k, None)
+            existing = self._items.get(jti)
+            if existing is not None and existing[1] > now:
+                return existing[0]
+            self._items[jti] = ("in_progress", expires_at)
+            return "started"
+
+    async def complete(self, jti: str) -> None:
+        async with self._guard():
+            expiry = self._items.get(jti, ("in_progress", utcnow()))[1]
+            self._items[jti] = ("completed", expiry)
+
+    async def abandon(self, jti: str) -> None:
+        async with self._guard():
+            existing = self._items.get(jti)
+            if existing is not None and existing[0] == "in_progress":
+                self._items.pop(jti, None)
+
+
+def _session_matches(session: LocalSession, subject: str | None, sid: str | None) -> bool:
+    if subject and session.user.subject != subject:
+        return False
+    if sid and session.user.session_id != sid:
+        return False
+    return bool(subject or sid)
+
+
+class InMemorySessionStore:
+    def __init__(self) -> None:
+        self._sessions: dict[str, LocalSession] = {}
+        self._rotations: dict[str, RotationRecord] = {}
+        self._lock = threading.RLock()
+
+    def create(self, session: LocalSession) -> None:
+        with self._lock:
+            self._purge()
+            if session.id in self._sessions:
+                raise StateError("session id collision")
+            self._sessions[session.id] = session
+
+    def get(self, session_id: str) -> LocalSession | None:
+        with self._lock:
+            self._purge()
+            return self._sessions.get(session_id)
+
+    def replace(self, session: LocalSession, *, expected_version: int) -> bool:
+        with self._lock:
+            self._purge()
+            current = self._sessions.get(session.id)
+            if current is None or current.version != expected_version:
+                return False
+            self._sessions[session.id] = session
+            return True
+
+    def delete(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+            self._rotations.pop(session_id, None)
+
+    def revoke_matching(self, subject: str | None, sid: str | None) -> int:
+        with self._lock:
+            self._purge()
+            targets = [
+                key
+                for key, session in self._sessions.items()
+                if _session_matches(session, subject, sid)
+            ]
+            for key in targets:
+                self._sessions.pop(key, None)
+                self._rotations.pop(key, None)
+            return len(targets)
+
+    def begin_rotation(
+        self,
+        session_id: str,
+        *,
+        owner: str,
+        old_refresh_digest: str,
+        lease_ttl_seconds: float,
+    ) -> RotationClaim:
+        with self._lock:
+            self._purge()
+            now = utcnow()
+            current = self._sessions.get(session_id)
+            if current is None:
+                return RotationClaim(status="missing")
+            current_digest = (
+                refresh_token_digest(current.tokens.refresh_token)
+                if current.tokens.refresh_token
+                else None
+            )
+            if current_digest != old_refresh_digest:
+                return RotationClaim(status="stale", session=current)
+            existing = self._rotations.get(session_id)
+            if existing is not None:
+                if existing.completed and existing.old_refresh_digest == old_refresh_digest:
+                    return RotationClaim(status="completed", session=current, record=existing)
+                if not existing.completed and existing.lease_expires_at > now:
+                    return RotationClaim(status="in_progress", session=current, record=existing)
+            record = RotationRecord(
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                started_at=now,
+                lease_expires_at=now + timedelta(seconds=lease_ttl_seconds),
+            )
+            self._rotations[session_id] = record
+            return RotationClaim(status="acquired", session=current, record=record)
+
+    def complete_rotation(
+        self,
+        session_id: str,
+        *,
+        owner: str,
+        old_refresh_digest: str,
+        updated: LocalSession,
+    ) -> bool:
+        with self._lock:
+            now = utcnow()
+            record = self._rotations.get(session_id)
+            current = self._sessions.get(session_id)
+            if (
+                record is None
+                or current is None
+                or record.owner != owner
+                or record.completed
+                or record.lease_expires_at <= now
+                or record.old_refresh_digest != old_refresh_digest
+            ):
+                return False
+            current_digest = (
+                refresh_token_digest(current.tokens.refresh_token)
+                if current.tokens.refresh_token
+                else None
+            )
+            if current_digest != old_refresh_digest:
+                return False
+            self._sessions[session_id] = updated
+            self._rotations[session_id] = replace(
+                record, completed=True, completed_version=updated.version
+            )
+            return True
+
+    def abandon_rotation(self, session_id: str, *, owner: str) -> None:
+        with self._lock:
+            record = self._rotations.get(session_id)
+            if record is not None and record.owner == owner and not record.completed:
+                self._rotations.pop(session_id, None)
+
+    def _purge(self) -> None:
+        now = utcnow()
+        for k in [k for k, s in self._sessions.items() if s.is_expired(now)]:
+            self._sessions.pop(k, None)
+            self._rotations.pop(k, None)
+
+
+class AsyncInMemorySessionStore:
+    def __init__(self) -> None:
+        self._sync = InMemorySessionStore()
+        self._lock: asyncio.Lock | None = None
+
+    def _guard(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def create(self, session: LocalSession) -> None:
+        async with self._guard():
+            self._sync.create(session)
+
+    async def get(self, session_id: str) -> LocalSession | None:
+        async with self._guard():
+            return self._sync.get(session_id)
+
+    async def replace(self, session: LocalSession, *, expected_version: int) -> bool:
+        async with self._guard():
+            return self._sync.replace(session, expected_version=expected_version)
+
+    async def delete(self, session_id: str) -> None:
+        async with self._guard():
+            self._sync.delete(session_id)
+
+    async def revoke_matching(self, subject: str | None, sid: str | None) -> int:
+        async with self._guard():
+            return self._sync.revoke_matching(subject, sid)
+
+    async def begin_rotation(
+        self,
+        session_id: str,
+        *,
+        owner: str,
+        old_refresh_digest: str,
+        lease_ttl_seconds: float,
+    ) -> RotationClaim:
+        async with self._guard():
+            return self._sync.begin_rotation(
+                session_id,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                lease_ttl_seconds=lease_ttl_seconds,
+            )
+
+    async def complete_rotation(
+        self,
+        session_id: str,
+        *,
+        owner: str,
+        old_refresh_digest: str,
+        updated: LocalSession,
+    ) -> bool:
+        async with self._guard():
+            return self._sync.complete_rotation(
+                session_id,
+                owner=owner,
+                old_refresh_digest=old_refresh_digest,
+                updated=updated,
+            )
+
+    async def abandon_rotation(self, session_id: str, *, owner: str) -> None:
+        async with self._guard():
+            self._sync.abandon_rotation(session_id, owner=owner)
+
+
+class InMemoryDataDeletionStore:
+    def __init__(self) -> None:
+        self._replay = InMemoryReplayGuard()
+        self._receipts: dict[str, dict[str, object]] = {}
+        self._lock = threading.Lock()
+
+    def consume_jti(self, jti: str, expires_at: datetime) -> bool:
+        return self._replay.consume(jti, expires_at)
+
+    def get_receipt(self, request_id: str) -> dict[str, object] | None:
+        with self._lock:
+            item = self._receipts.get(request_id)
+            return dict(item) if item is not None else None
+
+    def save_receipt(self, request_id: str, receipt: dict[str, object]) -> None:
+        with self._lock:
+            self._receipts[request_id] = dict(receipt)
+
+
+class AsyncInMemoryDataDeletionStore:
+    def __init__(self) -> None:
+        self._replay = AsyncInMemoryReplayGuard()
+        self._receipts: dict[str, dict[str, object]] = {}
+        self._lock: asyncio.Lock | None = None
+
+    def _guard(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def consume_jti(self, jti: str, expires_at: datetime) -> bool:
+        return await self._replay.consume(jti, expires_at)
+
+    async def get_receipt(self, request_id: str) -> dict[str, object] | None:
+        async with self._guard():
+            item = self._receipts.get(request_id)
+            return dict(item) if item is not None else None
+
+    async def save_receipt(self, request_id: str, receipt: dict[str, object]) -> None:
+        async with self._guard():
+            self._receipts[request_id] = dict(receipt)
+
+
+class InMemoryLock:
+    def __init__(self) -> None:
+        self._locks: dict[str, tuple[str, datetime]] = {}
+        self._guard = threading.Lock()
+
+    def acquire(self, key: str, owner: str, ttl_seconds: float) -> bool:
+        with self._guard:
+            now = utcnow()
+            existing = self._locks.get(key)
+            if existing is not None and existing[1] > now and existing[0] != owner:
+                return False
+            self._locks[key] = (owner, now + timedelta(seconds=ttl_seconds))
+            return True
+
+    def release(self, key: str, owner: str) -> bool:
+        with self._guard:
+            existing = self._locks.get(key)
+            if existing is not None and existing[0] == owner:
+                self._locks.pop(key, None)
+                return True
+            return False
+
+
+class AsyncInMemoryLock:
+    def __init__(self) -> None:
+        self._sync = InMemoryLock()
+        self._guard: asyncio.Lock | None = None
+
+    def _lock(self) -> asyncio.Lock:
+        if self._guard is None:
+            self._guard = asyncio.Lock()
+        return self._guard
+
+    async def acquire(self, key: str, owner: str, ttl_seconds: float) -> bool:
+        async with self._lock():
+            return self._sync.acquire(key, owner, ttl_seconds)
+
+    async def release(self, key: str, owner: str) -> bool:
+        async with self._lock():
+            return self._sync.release(key, owner)

@@ -1,0 +1,316 @@
+"""Immutable SDK configuration with strict security validation."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from .exceptions import ConfigurationError
+
+PRODUCTION_ISSUER = "https://auth.lybkov.ru"
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_SAME_SITE_VALUES = {"lax", "strict", "none"}
+_ACCESS_MODES = {"owner_only", "multi_user"}
+
+
+class SecretValue:
+    """A string secret whose repr and str are always redacted."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        if not isinstance(value, str) or not value:
+            raise ConfigurationError("secret must be a non-empty string")
+        self._value = value
+
+    def get_secret_value(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "SecretValue('***')"
+
+    def __str__(self) -> str:
+        return "***"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, SecretValue):
+            return self._value == other._value
+        return False
+
+    def __hash__(self) -> int:
+        return hash(self._value)
+
+
+def _bool(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"invalid boolean value: {value!r}")
+
+
+def _validate_http_url(value: str, name: str, *, allow_fragment: bool = False) -> str:
+    candidate = value.strip()
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ConfigurationError(f"{name} must be an absolute http(s) URL")
+    if parsed.username or parsed.password:
+        raise ConfigurationError(f"{name} must not contain credentials")
+    if not allow_fragment and parsed.fragment:
+        raise ConfigurationError(f"{name} must not contain a fragment")
+    return candidate
+
+
+def _normalize_issuer(value: str) -> str:
+    candidate = value.strip().rstrip("/")
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ConfigurationError("issuer must be an absolute http(s) URL")
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ConfigurationError("issuer must not contain credentials, query, or fragment")
+    return candidate
+
+
+def is_local_url(url: str) -> bool:
+    return (urlsplit(url).hostname or "").lower() in _LOCAL_HOSTS
+
+
+@dataclass(frozen=True, slots=True)
+class AuthConfig:
+    """Configuration for AuthClient and AsyncAuthClient."""
+
+    issuer: str = PRODUCTION_ISSUER
+    application_slug: str | None = None
+    application_name: str | None = None
+    application_url: str | None = None
+    application_version: str | None = None
+    application_description: str = ""
+    client_id: str | None = None
+    client_secret: SecretValue | None = field(default=None, repr=False)
+    client_type: Literal["confidential", "public"] = "confidential"
+    redirect_uri: str | None = None
+    post_logout_redirect_uri: str | None = None
+    backchannel_logout_uri: str | None = None
+    data_deletion_handler_uri: str | None = None
+    scopes: tuple[str, ...] = ("openid", "profile")
+    permissions: tuple[tuple[str, str], ...] = ()
+    access_mode: Literal["owner_only", "multi_user"] = "multi_user"
+    credentials_store: str | Path | None = None
+    session_store: str | None = None
+    diagnostics_enabled: bool = True
+    diagnostics_interval: float = 300.0
+    timeout: float = 5.0
+    access_timeout: float = 1.5
+    proxy: str | None = None
+    verify_tls: bool = True
+    token_endpoint_auth_method: Literal["client_secret_basic", "client_secret_post", "none"] = (
+        "client_secret_basic"
+    )
+    discovery_ttl_seconds: float = 300.0
+    jwks_ttl_seconds: float = 300.0
+    clock_skew_seconds: int = 60
+    state_ttl_seconds: int = 300
+    logout_token_max_age_seconds: int = 300
+    local_session_ttl_seconds: int = 3600
+    refresh_lock_ttl_seconds: float = 10.0
+    refresh_lock_wait_seconds: float = 5.0
+    refresh_lock_poll_seconds: float = 0.05
+    cookie_name: str = "lybkov_auth_session"
+    csrf_cookie_name: str = "lybkov_auth_csrf"
+    csrf_header_name: str = "X-CSRF-Token"
+    cookie_secure: bool = True
+    cookie_httponly: bool = True
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    cookie_path: str = "/"
+    cookie_domain: str | None = None
+    access_validation_url: str | None = None
+    backchannel_max_replay_seconds: int = 86400
+    max_response_bytes: int = 262_144
+    max_avatar_bytes: int = 5_242_880
+    allow_private_network: bool = False
+    user_agent: str = "lybkov-auth/0.1.0"
+    _allowed_algorithms: tuple[str, ...] = field(default=("RS256",), repr=False)
+
+    def __post_init__(self) -> None:
+        issuer = _normalize_issuer(self.issuer)
+        object.__setattr__(self, "issuer", issuer)
+
+        if self.application_slug is not None and not self.application_slug.strip():
+            raise ConfigurationError("application_slug must be a non-empty string")
+        if self.application_name is not None and not self.application_name.strip():
+            raise ConfigurationError("application_name must be a non-empty string")
+        if self.application_url is not None:
+            _validate_http_url(self.application_url, "application_url")
+
+        if self.client_id is not None and (not self.client_id or len(self.client_id) > 255):
+            raise ConfigurationError("client_id must be a non-empty string up to 255 chars")
+        if self.client_secret is not None and not isinstance(self.client_secret, SecretValue):
+            raise ConfigurationError("client_secret must be SecretValue")
+
+        if self.client_type not in {"confidential", "public"}:
+            raise ConfigurationError("client_type must be 'confidential' or 'public'")
+
+        if self.token_endpoint_auth_method not in {
+            "client_secret_basic",
+            "client_secret_post",
+            "none",
+        }:
+            raise ConfigurationError("unsupported token_endpoint_auth_method")
+        if self.client_type == "public" and self.token_endpoint_auth_method != "none":
+            object.__setattr__(self, "token_endpoint_auth_method", "none")
+
+        if self.redirect_uri is not None:
+            _validate_http_url(self.redirect_uri, "redirect_uri")
+        if self.post_logout_redirect_uri is not None:
+            _validate_http_url(self.post_logout_redirect_uri, "post_logout_redirect_uri")
+        if self.backchannel_logout_uri is not None:
+            _validate_http_url(self.backchannel_logout_uri, "backchannel_logout_uri")
+        if self.data_deletion_handler_uri is not None:
+            _validate_http_url(self.data_deletion_handler_uri, "data_deletion_handler_uri")
+
+        if not self.scopes or any(not scope or " " in scope for scope in self.scopes):
+            raise ConfigurationError("scopes must be non-empty strings without spaces")
+        if self.access_mode not in _ACCESS_MODES:
+            raise ConfigurationError("access_mode must be 'owner_only' or 'multi_user'")
+
+        if (
+            self.token_endpoint_auth_method != "none"
+            and self.client_id is not None
+            and self.client_id != "pending"
+            and self.client_secret is None
+        ):
+            raise ConfigurationError("client_secret is required for confidential clients")
+        if self.token_endpoint_auth_method == "none" and self.redirect_uri is None:
+            # Allow pending public registration if application_url is provided; otherwise require
+            if self.application_url is None and self.client_id is not None:
+                raise ConfigurationError("public clients require redirect_uri")
+
+        for value, name, maximum in (
+            (self.timeout, "timeout", 30.0),
+            (self.access_timeout, "access_timeout", 1.5),
+            (self.discovery_ttl_seconds, "discovery_ttl_seconds", 3600.0),
+            (self.jwks_ttl_seconds, "jwks_ttl_seconds", 3600.0),
+            (self.refresh_lock_ttl_seconds, "refresh_lock_ttl_seconds", 300.0),
+            (self.refresh_lock_wait_seconds, "refresh_lock_wait_seconds", 60.0),
+            (self.refresh_lock_poll_seconds, "refresh_lock_poll_seconds", 1.0),
+        ):
+            if not 0 < value <= maximum:
+                raise ConfigurationError(f"{name} must be in (0, {maximum}]")
+
+        if self.diagnostics_interval < 30.0:
+            raise ConfigurationError("diagnostics_interval must be >= 30.0 seconds")
+        if self.refresh_lock_ttl_seconds <= self.timeout:
+            raise ConfigurationError("refresh_lock_ttl_seconds must exceed timeout")
+
+        for value, name in (
+            (self.state_ttl_seconds, "state_ttl_seconds"),
+            (self.logout_token_max_age_seconds, "logout_token_max_age_seconds"),
+            (self.local_session_ttl_seconds, "local_session_ttl_seconds"),
+            (self.backchannel_max_replay_seconds, "backchannel_max_replay_seconds"),
+            (self.max_response_bytes, "max_response_bytes"),
+            (self.max_avatar_bytes, "max_avatar_bytes"),
+        ):
+            if value <= 0:
+                raise ConfigurationError(f"{name} must be positive")
+
+        if self.cookie_samesite not in _SAME_SITE_VALUES:
+            raise ConfigurationError("cookie_samesite must be lax, strict, or none")
+        if self.cookie_samesite == "none" and not self.cookie_secure:
+            raise ConfigurationError("SameSite=None requires Secure cookies")
+
+        local = is_local_url(issuer)
+        if issuer == PRODUCTION_ISSUER:
+            if not self.verify_tls or not self.cookie_secure:
+                raise ConfigurationError("production requires TLS verification and Secure cookies")
+            if self.redirect_uri is not None and urlsplit(self.redirect_uri).scheme != "https":
+                raise ConfigurationError("production redirect_uri must use HTTPS")
+        if not self.verify_tls and not local:
+            raise ConfigurationError("TLS verification may be disabled only for localhost")
+        if urlsplit(issuer).scheme != "https" and not local:
+            raise ConfigurationError("non-local issuers must use HTTPS")
+        if self.allow_private_network and not local:
+            raise ConfigurationError("allow_private_network is only permitted for local issuers")
+
+        if self.proxy is not None:
+            _validate_http_url(self.proxy, "proxy")
+        if self.access_validation_url is not None:
+            _validate_http_url(self.access_validation_url, "access_validation_url")
+
+        if not self._allowed_algorithms or any(alg != "RS256" for alg in self._allowed_algorithms):
+            raise ConfigurationError("only RS256 ID/logout/deletion token signatures are supported")
+
+    @property
+    def effective_client_id(self) -> str:
+        return self.client_id or "pending"
+
+    @property
+    def discovery_url(self) -> str:
+        return f"{self.issuer}/.well-known/openid-configuration"
+
+    @property
+    def access_url(self) -> str:
+        return self.access_validation_url or f"{self.issuer}/api/v1/access/validate"
+
+    @classmethod
+    def from_env(
+        cls,
+        prefix: str = "LYBKOV_AUTH_",
+        environ: Mapping[str, str] | None = None,
+    ) -> AuthConfig:
+        """Build AuthConfig from environment variables without echoing secrets."""
+        values = os.environ if environ is None else environ
+
+        def optional(name: str) -> str | None:
+            raw = values.get(prefix + name)
+            return raw.strip() if raw and raw.strip() else None
+
+        issuer = optional("ISSUER") or PRODUCTION_ISSUER
+        scopes_raw = values.get(prefix + "SCOPES", "openid profile")
+        scopes = tuple(s for s in scopes_raw.split() if s)
+        secret_raw = optional("CLIENT_SECRET")
+        verify_tls_raw = optional("VERIFY_TLS")
+        cookie_secure_raw = optional("COOKIE_SECURE")
+        diag_enabled_raw = optional("DIAGNOSTICS_ENABLED")
+        timeout_raw = optional("TIMEOUT")
+        access_timeout_raw = optional("ACCESS_TIMEOUT")
+        diag_interval_raw = optional("DIAGNOSTICS_INTERVAL")
+        client_type_raw = optional("CLIENT_TYPE") or "confidential"
+        auth_method_raw = optional("TOKEN_ENDPOINT_AUTH_METHOD") or (
+            "none" if client_type_raw == "public" else "client_secret_basic"
+        )
+        access_mode_raw = optional("ACCESS_MODE") or "multi_user"
+        samesite_raw = (optional("COOKIE_SAMESITE") or "lax").lower()
+
+        return cls(
+            issuer=issuer,
+            application_slug=optional("APPLICATION_SLUG"),
+            application_name=optional("APPLICATION_NAME"),
+            application_url=optional("APPLICATION_URL"),
+            application_version=optional("APPLICATION_VERSION"),
+            application_description=optional("APPLICATION_DESCRIPTION") or "",
+            client_id=optional("CLIENT_ID"),
+            client_secret=SecretValue(secret_raw) if secret_raw else None,
+            client_type=client_type_raw,  # type: ignore[arg-type]
+            redirect_uri=optional("REDIRECT_URI"),
+            post_logout_redirect_uri=optional("POST_LOGOUT_REDIRECT_URI"),
+            backchannel_logout_uri=optional("BACKCHANNEL_LOGOUT_URI"),
+            data_deletion_handler_uri=optional("DATA_DELETION_HANDLER_URI"),
+            scopes=scopes,
+            access_mode=access_mode_raw,  # type: ignore[arg-type]
+            credentials_store=optional("CREDENTIALS_STORE"),
+            session_store=optional("SESSION_STORE"),
+            diagnostics_enabled=_bool(diag_enabled_raw) if diag_enabled_raw else True,
+            diagnostics_interval=float(diag_interval_raw) if diag_interval_raw else 300.0,
+            timeout=float(timeout_raw) if timeout_raw else 5.0,
+            access_timeout=float(access_timeout_raw) if access_timeout_raw else 1.5,
+            proxy=optional("PROXY"),
+            verify_tls=_bool(verify_tls_raw) if verify_tls_raw else True,
+            token_endpoint_auth_method=auth_method_raw,  # type: ignore[arg-type]
+            cookie_secure=_bool(cookie_secure_raw) if cookie_secure_raw else True,
+            cookie_samesite=samesite_raw,  # type: ignore[arg-type]
+        )
