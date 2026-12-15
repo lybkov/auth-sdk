@@ -22,8 +22,13 @@ htmlcov/
 credentials*.json
 
 # Reports, logs, archives
-REPORTS/
-M*/
+/REPORTS/
+/M5/
+/M5.1/
+/M5.1_M6/
+/M6/
+/M6.1/
+/M6.2/
 *.zip
 *.tar.gz
 *.tgz
