@@ -62,6 +62,9 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "S", "B", "UP", "RUF"]
 ignore = ["S101", "S105", "S106", "S112"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["lybkov_auth", "tests", "scripts"]
+
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["B008", "B017", "E402", "F841", "RUF012", "S108", "S501"]
 "examples/**" = ["B008", "RUF012"]

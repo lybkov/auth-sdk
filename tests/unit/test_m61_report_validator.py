@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from scripts.validate_reports import (
     load_junit_results,
     validate_acceptance_matrix,
