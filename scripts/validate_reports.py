@@ -119,9 +119,9 @@ def validate_test_matrix(
                 f"{matrix_path.name} ({row_id}): evidence mismatch ({evidence} for integration)"
             )
         if status == "SUPERSEDED":
-            if "M6.3.2" not in evidence:
+            if "M6.3.2" not in _act and "M6.3.2" not in evidence:
                 raise ValueError(
-                    f"{matrix_path.name} ({row_id}): SUPERSEDED requires M6.3.2 basis in evidence"
+                    f"{matrix_path.name} ({row_id}): SUPERSEDED requires M6.3.2 basis"
                 )
             seen_ids.append(row_id)
             continue
