@@ -1,3 +1,2 @@
-# Verified false-positive test fixtures in historical commit 9438956e
-9438956e153567b2c47259860b22d4bb54f25e85:tests/unit/test_docs_and_examples.py:generic-api-key:35
-9438956e153567b2c47259860b22d4bb54f25e85:tests/unit/test_storage_and_migration.py:generic-api-key:120
+# False-positive git commit SHA pinned in M6.3 CI workflow
+ebf639b756c261c0d90077dbf87baa57bc7e1dd8:.github/workflows/ci.yml:generic-api-key:77

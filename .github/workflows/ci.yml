@@ -23,7 +23,7 @@ jobs:
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli -a redispass0123456789abcdef0123456 ping"
+          --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 5
@@ -71,7 +71,7 @@ jobs:
       - name: Deploy Real Auth M6.3.1 and run full integration suite
         if: matrix.python-version == '3.11'
         env:
-          LYBKOV_TEST_REDIS_URL: redis://:redispass0123456789abcdef0123456@127.0.0.1:6379/0
+          LYBKOV_TEST_REDIS_URL: redis://:redispass0123456789abcdef0123456@127.0.0.1:16379/0
           LYBKOV_TEST_POSTGRES_DSN: postgresql://auth:authpass0123456789abcdef01234567@127.0.0.1:5432/auth
           AUTH_REPO_TOKEN: ${{ secrets.AUTH_REPO_TOKEN }}
           AUTH_COMMIT_SHA: "4379db47caed517d6203bf81a7b526b94caf1234"  # gitleaks:allow
@@ -81,6 +81,8 @@ jobs:
             echo "ERROR: AUTH_REPO_TOKEN is required to deploy real Auth M6.3.1 in CI" >&2
             exit 1
           fi
+          docker rm -f auth-ci-redis 2>/dev/null || true
+          docker run -d --name auth-ci-redis -p 16379:6379 redis:7-alpine --requirepass redispass0123456789abcdef0123456
           git clone "https://x-access-token:${AUTH_REPO_TOKEN}@github.com/lybkov/auth.git" /tmp/auth-m63
           git -C /tmp/auth-m63 checkout "${AUTH_COMMIT_SHA}"
           ACTUAL_SHA=$(git -C /tmp/auth-m63 rev-parse HEAD)
@@ -111,7 +113,7 @@ jobs:
           export AUTH_POSTGRES_USER=auth
           export AUTH_POSTGRES_DB=auth
           export AUTH_REDIS_HOST=127.0.0.1
-          export AUTH_REDIS_PORT=6379
+          export AUTH_REDIS_PORT=16379
           export AUTH_ENABLE_AUTO_APP_REGISTRATION=true
           (
             cd /tmp/auth-m63/backend
@@ -156,7 +158,7 @@ jobs:
       - name: Run Redis & PostgreSQL integration tests (non-3.11 matrix)
         if: matrix.python-version != '3.11'
         env:
-          LYBKOV_TEST_REDIS_URL: redis://:redispass0123456789abcdef0123456@127.0.0.1:6379/0
+          LYBKOV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           LYBKOV_TEST_POSTGRES_DSN: postgresql://auth:authpass0123456789abcdef01234567@127.0.0.1:5432/auth
         run: .venv/bin/python -m pytest tests/integration/test_m51_multiprocess_and_crash.py -ra
 

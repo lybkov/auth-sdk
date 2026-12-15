@@ -219,6 +219,7 @@ def main() -> int:
         ("M6_TEST_MATRIX.md", "m6_tests"),
         ("M6_1_TEST_MATRIX.md", "m6_1_tests"),
         ("M6_3_TEST_MATRIX.md", "m6_3_tests"),
+        ("M6_3_1_TEST_MATRIX.md", "m6_3_1_tests"),
     ):
         if reg_key not in registry:
             continue
@@ -237,6 +238,7 @@ def main() -> int:
         ("M6_ACCEPTANCE_MATRIX.md", "m6_acceptance"),
         ("M6_1_ACCEPTANCE_MATRIX.md", "m6_1_acceptance"),
         ("M6_3_ACCEPTANCE_MATRIX.md", "m6_3_acceptance"),
+        ("M6_3_1_ACCEPTANCE_MATRIX.md", "m6_3_1_acceptance"),
     ):
         if reg_key not in registry:
             continue
