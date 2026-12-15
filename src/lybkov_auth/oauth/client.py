@@ -375,6 +375,7 @@ class OAuthClient:
             or self.config.client_type != "confidential"
             or self.config.token_endpoint_auth_method == "none"
             or self.config.client_secret is None
+            or not self.config.instance_private_jwk
         ):
             return False
         discovery = self._discovery.get_discovery()
@@ -600,6 +601,7 @@ class AsyncOAuthClient:
             or self.config.client_type != "confidential"
             or self.config.token_endpoint_auth_method == "none"
             or self.config.client_secret is None
+            or not self.config.instance_private_jwk
         ):
             return False
         discovery = await self._discovery.get_discovery()

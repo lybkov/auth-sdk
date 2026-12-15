@@ -128,14 +128,23 @@ def _make_config(
     *,
     client_type: str = "confidential",
     secret: str | None = "sec-1234567890",  # noqa: S107
+    with_key: bool = True,
 ) -> AuthConfig:
+    from joserfc import jwk as _jwk
+
     method = "client_secret_basic" if client_type == "confidential" else "none"
+    priv_jwk = (
+        dict(_jwk.OKPKey.generate_key("Ed25519").as_dict(private=True))
+        if client_type == "confidential" and with_key
+        else None
+    )
     return AuthConfig(
         issuer="https://auth.example.test",
         client_id="client-1",
         client_secret=SecretValue(secret) if secret else None,
         client_type=client_type,  # type: ignore[arg-type]
         token_endpoint_auth_method=method,  # type: ignore[arg-type]
+        instance_private_jwk=priv_jwk,
         refresh_recovery_max_attempts=3,
         refresh_recovery_backoff_base_seconds=0.01,
         refresh_recovery_backoff_max_seconds=0.02,
@@ -297,10 +306,13 @@ st = (
     if kind == "file"
     else SQLiteStorage(store_path, encryption_key=b"s" * 32)
 )
+from joserfc import jwk as _jwk
+_worker_jwk = dict(_jwk.OKPKey.generate_key("Ed25519").as_dict(private=True))
 cfg = AuthConfig(
     issuer="https://auth.example.test",
     client_id="client-1",
     client_secret=SecretValue("sec-1234567890"),
+    instance_private_jwk=_worker_jwk,
     timeout=0.05,
     refresh_lock_ttl_seconds=0.1,
 )

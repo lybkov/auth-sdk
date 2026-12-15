@@ -24,7 +24,7 @@ def new_operation_id() -> str:
 
 
 def can_sign_recovery_proof(config: AuthConfig) -> bool:
-    return bool(config.instance_private_jwk or config.client_secret is not None)
+    return bool(config.instance_private_jwk)
 
 
 def build_recovery_proof(
@@ -33,11 +33,6 @@ def build_recovery_proof(
     operation_id: str,
     refresh_token: str,
 ) -> tuple[str, str]:
-    secret_val = (
-        config.client_secret.get_secret_value()
-        if config.client_secret is not None
-        else None
-    )
     if not config.client_id:
         raise CredentialsError("client_id is required for Refresh Recovery")
     return sign_refresh_recovery_proof(
@@ -45,7 +40,6 @@ def build_recovery_proof(
         operation_id=operation_id,
         refresh_token=refresh_token,
         instance_private_jwk=config.instance_private_jwk,
-        client_secret=secret_val,
     )
 
 

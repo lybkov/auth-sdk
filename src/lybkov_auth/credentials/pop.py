@@ -112,10 +112,13 @@ def sign_refresh_recovery_proof(
     operation_id: str,
     refresh_token: str,
     instance_private_jwk: Mapping[str, Any] | None = None,
-    client_secret: str | None = None,
     ttl_seconds: int = POP_TTL_SECONDS,
 ) -> tuple[str, str]:
-    """Sign a single-use Refresh Recovery proof JWT and return (jwt, binding_key_id)."""
+    """Sign a single-use Ed25519 Refresh Recovery proof JWT and return (jwt, binding_key_id)."""
+    if not instance_private_jwk:
+        raise CredentialsError(
+            "Refresh Recovery requires a registered Ed25519 instance_private_jwk"
+        )
     now = int(time.time())
     rth = hashlib.sha256(refresh_token.encode("ascii")).hexdigest()
     claims: dict[str, Any] = {
@@ -129,31 +132,13 @@ def sign_refresh_recovery_proof(
         "iat": now,
         "exp": now + min(max(1, ttl_seconds), POP_TTL_SECONDS),
     }
-    if instance_private_jwk:
-        key = jwk.OKPKey.import_key(dict(instance_private_jwk))
-        token = str(
-            jwt.encode(
-                {"alg": POP_ALG, "typ": "refresh-recovery-pop+jwt"},
-                claims,
-                key,
-                algorithms=[POP_ALG],
-            )
+    key = jwk.OKPKey.import_key(dict(instance_private_jwk))
+    token = str(
+        jwt.encode(
+            {"alg": POP_ALG, "typ": "refresh-recovery-pop+jwt"},
+            claims,
+            key,
+            algorithms=[POP_ALG],
         )
-        return token, f"ed25519:{key.thumbprint()}"
-    if client_secret:
-        hmac_key = hashlib.sha256(
-            b"auth:refresh-recovery-pop:v1:" + client_secret.encode("utf-8")
-        ).digest()
-        oct_key = jwk.OctKey.import_key(hmac_key)
-        token = str(
-            jwt.encode(
-                {"alg": "HS256", "typ": "refresh-recovery-pop+jwt"},
-                claims,
-                oct_key,
-                algorithms=["HS256"],
-            )
-        )
-        return token, "client_secret_hs256"
-    raise CredentialsError(
-        "Refresh Recovery requires instance_private_jwk or client_secret"
     )
+    return token, f"ed25519:{key.thumbprint()}"

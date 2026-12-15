@@ -23,7 +23,7 @@ jobs:
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "redis-cli -a redispass0123456789abcdef0123456 ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 5
@@ -68,16 +68,17 @@ jobs:
       - name: Run unit and M6 adapter/storage tests
         run: .venv/bin/python -m pytest tests/unit -ra
 
-      - name: Deploy Real Auth M6.3 and run full integration suite
+      - name: Deploy Real Auth M6.3.1 and run full integration suite
         if: matrix.python-version == '3.11'
         env:
-          LYBKOV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          LYBKOV_TEST_REDIS_URL: redis://:redispass0123456789abcdef0123456@127.0.0.1:6379/0
           LYBKOV_TEST_POSTGRES_DSN: postgresql://auth:authpass0123456789abcdef01234567@127.0.0.1:5432/auth
           AUTH_REPO_TOKEN: ${{ secrets.AUTH_REPO_TOKEN }}
-          AUTH_COMMIT_SHA: "088f665369998fbfc685adc5428a619e93965d6f"
+          AUTH_COMMIT_SHA: "4379db47caed517d6203bf81a7b526b94caf1234"  # gitleaks:allow
         run: |
+          set -euo pipefail
           if [ -z "${AUTH_REPO_TOKEN}" ]; then
-            echo "ERROR: AUTH_REPO_TOKEN is required to deploy real Auth M6.3 in CI" >&2
+            echo "ERROR: AUTH_REPO_TOKEN is required to deploy real Auth M6.3.1 in CI" >&2
             exit 1
           fi
           git clone "https://x-access-token:${AUTH_REPO_TOKEN}@github.com/lybkov/auth.git" /tmp/auth-m63
@@ -99,6 +100,7 @@ jobs:
           chmod 600 /tmp/auth-secrets/* /tmp/auth-secrets/keys/* 2>/dev/null || true
           export AUTH_ENVIRONMENT=development
           export AUTH_PUBLIC_HOST=127.0.0.1:8000
+          export AUTH_WEBAUTHN_DEV_ORIGIN=http://localhost:8000
           export AUTH_SECRETS_DIR=/tmp/auth-secrets
           export AUTH_TOTP_KEYS_DIR=/tmp/auth-secrets/keys
           export AUTH_PAT_KEYS_DIR=/tmp/auth-secrets/keys
@@ -121,23 +123,42 @@ jobs:
             echo $! > /tmp/auth-celery.pid
           )
           for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8000/.well-known/openid-configuration >/dev/null; then
+            if curl -sf http://localhost:8000/.well-known/openid-configuration >/dev/null; then
               break
             fi
             sleep 1
           done
-          curl -sf http://127.0.0.1:8000/.well-known/openid-configuration >/dev/null
-          export LYBKOV_REAL_AUTH_URL=http://127.0.0.1:8000
+          curl -sf http://localhost:8000/.well-known/openid-configuration >/dev/null
+
+          # FIX-04 negative check: missing required env vars MUST fail (exit != 0), never skip!
+          if LYBKOV_REQUIRE_INTEGRATION=1 .venv/bin/python -m pytest tests/integration/test_m63_real_auth_integration.py -q; then
+            echo "ERROR: Integration test skipped instead of failing when env vars were missing!" >&2
+            exit 1
+          fi
+
+          # FIX-03 automated real Auth provisioning (Owner + App Request + Ed25519 + OAuth PKCE)
+          .venv/bin/python scripts/ci_setup_real_auth.py \
+            --auth-url http://localhost:8000 \
+            --auth-backend-dir /tmp/auth-m63/backend \
+            --env-file /tmp/ci-real-auth-env.sh \
+            --origin http://localhost:8000
+          set -a; source /tmp/ci-real-auth-env.sh; set +a
+          export LYBKOV_REQUIRE_INTEGRATION=1
           mkdir -p REPORTS/LOGS/ci REPORTS/LOGS/junit
-          .venv/bin/python -m pytest tests/integration -ra --junitxml=REPORTS/LOGS/junit/integration.xml | tee REPORTS/LOGS/ci/integration.log
+          .venv/bin/python -m pytest \
+            tests/integration/test_m63_real_auth_integration.py \
+            tests/integration/test_m63_1_all_storages_and_adapters.py \
+            tests/integration/test_m51_multiprocess_and_crash.py \
+            -ra --junitxml=REPORTS/LOGS/junit/integration.xml | tee REPORTS/LOGS/ci/integration.log
+          rm -f /tmp/ci-real-auth-env.sh
           kill $(cat /tmp/auth-server.pid) $(cat /tmp/auth-celery.pid) 2>/dev/null || true
 
       - name: Run Redis & PostgreSQL integration tests (non-3.11 matrix)
         if: matrix.python-version != '3.11'
         env:
-          LYBKOV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          LYBKOV_TEST_REDIS_URL: redis://:redispass0123456789abcdef0123456@127.0.0.1:6379/0
           LYBKOV_TEST_POSTGRES_DSN: postgresql://auth:authpass0123456789abcdef01234567@127.0.0.1:5432/auth
-        run: .venv/bin/python -m pytest tests/integration/test_storage_integration.py -ra
+        run: .venv/bin/python -m pytest tests/integration/test_m51_multiprocess_and_crash.py -ra
 
       - name: Build wheel and sdist
         if: matrix.python-version == '3.11'

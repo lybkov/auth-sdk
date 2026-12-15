@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -36,9 +37,17 @@ REAL_REFRESH_TOKEN = os.getenv("LYBKOV_TEST_REFRESH_TOKEN", "")
 REAL_REFRESH_TOKEN_CRASH = os.getenv("LYBKOV_TEST_REFRESH_TOKEN_CRASH", "")
 REAL_USER_ID = os.getenv("LYBKOV_TEST_USER_ID", "")
 REAL_APP_SESSION_ID = os.getenv("LYBKOV_TEST_APP_SESSION_ID", "")
+_RAW_JWK = os.getenv("LYBKOV_TEST_INSTANCE_PRIVATE_JWK", "")
+REAL_INSTANCE_PRIVATE_JWK = json.loads(_RAW_JWK) if _RAW_JWK else None
 
 _REQUIRES_REAL_AUTH = pytest.mark.skipif(
-    not (REAL_AUTH_ISSUER and REAL_CLIENT_ID and REAL_CLIENT_SECRET and REAL_REFRESH_TOKEN_CRASH),
+    not (
+        REAL_AUTH_ISSUER
+        and REAL_CLIENT_ID
+        and REAL_CLIENT_SECRET
+        and REAL_REFRESH_TOKEN_CRASH
+        and REAL_INSTANCE_PRIVATE_JWK
+    ),
     reason="Real Auth M6.3 integration environment variables not set",
 )
 
@@ -90,6 +99,7 @@ cfg = AuthConfig(
     issuer={REAL_AUTH_ISSUER!r},
     client_id={REAL_CLIENT_ID!r},
     client_secret=SecretValue({REAL_CLIENT_SECRET!r}),
+    instance_private_jwk={REAL_INSTANCE_PRIVATE_JWK!r},
     redirect_uri="http://127.0.0.1:18000/callback",
     scopes=("openid", "profile", "email", "offline_access"),
     verify_tls=False,
@@ -120,6 +130,7 @@ with AuthClient(cfg, session_store=st) as auth:
         issuer=REAL_AUTH_ISSUER,
         client_id=REAL_CLIENT_ID,
         client_secret=SecretValue(REAL_CLIENT_SECRET),
+        instance_private_jwk=REAL_INSTANCE_PRIVATE_JWK,
         redirect_uri="http://127.0.0.1:18000/callback",
         scopes=("openid", "profile", "email", "offline_access"),
         verify_tls=False,
@@ -146,6 +157,7 @@ def test_m63_real_auth_redis_and_postgres_recovery() -> None:
         issuer=REAL_AUTH_ISSUER,
         client_id=REAL_CLIENT_ID,
         client_secret=SecretValue(REAL_CLIENT_SECRET),
+        instance_private_jwk=REAL_INSTANCE_PRIVATE_JWK,
         redirect_uri="http://127.0.0.1:18000/callback",
         scopes=("openid", "profile", "email", "offline_access"),
         verify_tls=False,
