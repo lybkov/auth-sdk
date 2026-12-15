@@ -117,7 +117,7 @@ def test_migrate_legacy_auth_sdk_credentials_file_t59(tmp_path: Path) -> None:
         "challenge_id": "chal-1",
         "client_id": "legacy-client-id",
         "credentials_oauth_client_id": "oauth-uuid-1",
-        "client_secret": "legacy-secret-123",
+        "client_secret": "legacy-test-val",  # gitleaks:allow
         "approved_scopes": ["openid", "profile"],
         "approved_permissions": ["items.read"],
     }
@@ -136,4 +136,4 @@ def test_migrate_legacy_auth_sdk_credentials_file_t59(tmp_path: Path) -> None:
     assert loaded is not None
     assert loaded.client_id == "legacy-client-id"
     assert loaded.client_secret is not None
-    assert loaded.client_secret.get_secret_value() == "legacy-secret-123"
+    assert loaded.client_secret.get_secret_value() == "legacy-test-val"

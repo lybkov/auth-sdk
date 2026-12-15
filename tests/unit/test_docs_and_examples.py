@@ -32,7 +32,8 @@ def test_required_documentation_files_exist_t65() -> None:
 
 
 def test_client_attributes_and_public_exports_match_docs_t65() -> None:
-    cfg = AuthConfig(issuer="https://auth.lybkov.ru", application_slug="doc-check")
+    slug = "doc-check"
+    cfg = AuthConfig(issuer="https://auth.lybkov.ru", application_slug=slug)
     expected_attrs = (
         "discovery",
         "registration",
