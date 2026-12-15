@@ -207,12 +207,14 @@ def main() -> int:
     reg_path = args.registry or (args.repo_root / "scripts" / "requirements_registry.json")
     registry = json.loads(reg_path.read_text(encoding="utf-8"))
 
-    junit = load_junit_results(
-        [
-            args.reports_dir / "LOGS" / "junit" / "unit.xml",
-            args.reports_dir / "LOGS" / "junit" / "integration.xml",
-        ]
-    )
+    junit_paths = [
+        args.reports_dir / "LOGS" / "junit" / "unit.xml",
+        args.reports_dir / "LOGS" / "junit" / "integration.xml",
+    ]
+    m61_xml = args.reports_dir / "LOGS" / "junit" / "m61_integration.xml"
+    if m61_xml.is_file():
+        junit_paths.append(m61_xml)
+    junit = load_junit_results(junit_paths)
     for fname, reg_key in (
         ("M5_TEST_MATRIX.md", "m5_tests"),
         ("M5_1_REGRESSION_MATRIX.md", "m5_1_tests"),
