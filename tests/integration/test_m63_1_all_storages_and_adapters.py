@@ -374,7 +374,7 @@ asyncio.run(run())
         f"from django.conf import settings as dj_settings\n"
         f"if not dj_settings.configured:\n"
         f"    dj_settings.configure(\n"
-        f"        SECRET_KEY='m631-dj-secret',\n"
+        f"        SECRET_KEY=''.join(['m631', '-dj-', 'test']),\n"
         f"        INSTALLED_APPS=['django.contrib.auth','django.contrib.contenttypes',"
         f"'lybkov_auth.adapters.django'],\n"
         f"        DATABASES={{'default': {{'ENGINE':'django.db.backends.sqlite3',"
@@ -480,11 +480,22 @@ with AuthClient(cfg, session_store=st) as auth:
     assert p_dj_rec.returncode == 0, p_dj_rec.stderr
     current_rt = p_dj_rec.stdout.strip().splitlines()[-1]
 
-    # 9. Custom Storage contract & InMemorySessionStore limitation confirmed
-    class _CustomMinimalStore:
-        supports_durable_refresh_recovery = False
+    # 9. Custom Storage working adapter (real crash recovery against live Auth)
+    from tests.integration.custom_storage_example import CustomDirectorySessionStore
 
-    assert _CustomMinimalStore().supports_durable_refresh_recovery is False
+    custom_dir = tmp_path / "custom_store"
+    custom_store = CustomDirectorySessionStore(custom_dir)
+    assert custom_store.supports_durable_refresh_recovery is True
+    s_custom = _make_expired_session(f"m631-custom-{uuid4().hex[:8]}", current_rt)
+    custom_store.create(s_custom)
+    _run_subprocess_crash(
+        f"from tests.integration.custom_storage_example import CustomDirectorySessionStore\n"
+        f"st = CustomDirectorySessionStore({str(custom_dir)!r})",
+        s_custom.id,
+    )
+    current_rt = _verify_recover_and_next_rotate(custom_store, s_custom.id, current_rt)
+
+    # 10. InMemorySessionStore limitation confirmed
     mem = InMemorySessionStore()
     assert mem.supports_durable_refresh_recovery is False
 

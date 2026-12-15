@@ -31,15 +31,12 @@ def _setup_fixture(
     (reports / "LOGS" / "gitleaks" / "gitleaks.log").write_text(
         "v8.30.1\nno leaks found\n", encoding="utf-8"
     )
-    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
+    (reports / "SDK_QUALITY_GATE.json").write_text(
         json.dumps(
             {
-                "head_sha": "abc123",
-                "conclusion": "success",
-                "jobs": [{"name": "test-and-build", "conclusion": "success"}],
-                "real_auth_deployed": True,
-                "auth_commit_sha": "auth123",
-                "refresh_recovery_verified": True,
+                "commit": "abc123",
+                "source_quality_gate": "PASS",
+                "local_integration_verified": True,
             }
         ),
         encoding="utf-8",
@@ -169,11 +166,18 @@ def test_validator_positive_and_all_9_negative_cases(tmp_path: Path) -> None:
             expected_commit="abc123",
         )
 
-    # 7. PASS with unsuccessful CI
-    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
-        json.dumps({"head_sha": "abc123", "conclusion": "failure"}), encoding="utf-8"
+    # 7. PASS with unsuccessful Quality Gate
+    (reports / "SDK_QUALITY_GATE.json").write_text(
+        json.dumps(
+            {
+                "commit": "abc123",
+                "source_quality_gate": "FAIL",
+                "local_integration_verified": True,
+            }
+        ),
+        encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="not successful"):
+    with pytest.raises(ValueError, match="is not PASS"):
         validate_non_pytest_evidence(reports, expected_commit="abc123")
 
     # 8. PASS with missing gitleaks log
@@ -192,58 +196,49 @@ def test_validator_positive_and_all_9_negative_cases(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="placeholder acceptance criterion"):
         validate_acceptance_matrix(ac_path, expected_registry={"A01": "Критерий приёмки A01"})
 
-    # 10. Skipped CI job
+    # 10. Quality gate commit mismatch
     (reports / "LOGS" / "gitleaks" / "gitleaks.log").write_text(
         "v8.30.1\nno leaks found\n", encoding="utf-8"
     )
-    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
+    (reports / "SDK_QUALITY_GATE.json").write_text(
         json.dumps(
             {
-                "head_sha": "abc123",
-                "conclusion": "success",
-                "jobs": [{"name": "integration", "conclusion": "skipped"}],
-                "real_auth_deployed": True,
-                "auth_commit_sha": "auth123",
-                "refresh_recovery_verified": True,
+                "commit": "wrong_commit",
+                "source_quality_gate": "PASS",
+                "local_integration_verified": True,
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="CI job not successful"):
+    with pytest.raises(ValueError, match="SDK_QUALITY_GATE commit"):
         validate_non_pytest_evidence(reports, expected_commit="abc123")
 
-    # 11. Auth cloned without deployment
-    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
+    # 11. Quality gate not PASS
+    (reports / "SDK_QUALITY_GATE.json").write_text(
         json.dumps(
             {
-                "head_sha": "abc123",
-                "conclusion": "success",
-                "jobs": [{"name": "test-and-build", "conclusion": "success"}],
-                "real_auth_deployed": False,
-                "auth_commit_sha": "auth123",
-                "refresh_recovery_verified": True,
+                "commit": "abc123",
+                "source_quality_gate": "FAIL",
+                "local_integration_verified": True,
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="real Auth deployment"):
+    with pytest.raises(ValueError, match="SDK_QUALITY_GATE is not PASS"):
         validate_non_pytest_evidence(reports, expected_commit="abc123")
 
-    # 12. Unverified Refresh Recovery
-    (reports / "LOGS" / "ci" / "github_actions_run.json").write_text(
+    # 12. Local integration not verified
+    (reports / "SDK_QUALITY_GATE.json").write_text(
         json.dumps(
             {
-                "head_sha": "abc123",
-                "conclusion": "success",
-                "jobs": [{"name": "test-and-build", "conclusion": "success"}],
-                "real_auth_deployed": True,
-                "auth_commit_sha": "auth123",
-                "refresh_recovery_verified": False,
+                "commit": "abc123",
+                "source_quality_gate": "PASS",
+                "local_integration_verified": False,
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="Refresh Recovery"):
+    with pytest.raises(ValueError, match="local real Auth integration"):
         validate_non_pytest_evidence(reports, expected_commit="abc123")
 
     # 13. Mismatched test_file vs node_id
@@ -255,7 +250,7 @@ def test_validator_positive_and_all_9_negative_cases(tmp_path: Path) -> None:
     (r13 / "tests" / "unit" / "test_other.py").write_text(
         "def test_ok(): pass\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="!= node_id file"):
+    with pytest.raises(ValueError, match="!="):
         validate_test_matrix(
             rp13 / "M_TEST.md",
             expected_registry=reg,

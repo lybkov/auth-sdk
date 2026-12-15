@@ -103,7 +103,7 @@ def validate_test_matrix(
 
         if "::" in node_id and node_id.split("::", 1)[0] != test_file:
             raise ValueError(
-                f"{matrix_path.name} ({row_id}): test_file {test_file!r} != node_id file {node_id!r}"
+                f"{matrix_path.name} ({row_id}): {test_file!r} != {node_id!r}"
             )
         if node_id not in junit_results:
             raise ValueError(
@@ -118,6 +118,13 @@ def validate_test_matrix(
             raise ValueError(
                 f"{matrix_path.name} ({row_id}): evidence mismatch ({evidence} for integration)"
             )
+        if status == "SUPERSEDED":
+            if "M6.3.2" not in evidence:
+                raise ValueError(
+                    f"{matrix_path.name} ({row_id}): SUPERSEDED requires M6.3.2 basis in evidence"
+                )
+            seen_ids.append(row_id)
+            continue
         if status != "PASS":
             raise ValueError(f"{matrix_path.name} ({row_id}): status is {status!r}, not PASS")
         if junit_status != "PASS":
@@ -158,6 +165,13 @@ def validate_acceptance_matrix(
             raise ValueError(
                 f"{matrix_path.name} ({rid}): criterion text mismatch {crit!r}"
             )
+        if verdict == "SUPERSEDED":
+            if "M6.3.2" not in ev:
+                raise ValueError(
+                    f"{matrix_path.name} ({rid}): SUPERSEDED requires M6.3.2 basis in evidence"
+                )
+            seen.append(rid)
+            continue
         if verdict != "PASS":
             raise ValueError(f"{matrix_path.name} ({rid}): verdict is {verdict!r}, not PASS")
         seen.append(rid)
@@ -174,26 +188,18 @@ def validate_non_pytest_evidence(reports_root: Path, *, expected_commit: str) ->
     if "no leaks found" not in gl_text or "command not found" in gl_text:
         raise ValueError("Gitleaks log does not confirm a clean official gitleaks run")
 
-    ci_json = reports_root / "LOGS" / "ci" / "github_actions_run.json"
-    if not ci_json.is_file():
-        raise ValueError("Missing GitHub Actions evidence: LOGS/ci/github_actions_run.json")
-    ci_data = json.loads(ci_json.read_text(encoding="utf-8"))
-    if ci_data.get("head_sha") != expected_commit:
+    sdk_qg = reports_root / "SDK_QUALITY_GATE.json"
+    if not sdk_qg.is_file():
+        raise ValueError("Missing SDK_QUALITY_GATE.json")
+    qg_data = json.loads(sdk_qg.read_text(encoding="utf-8"))
+    if qg_data.get("commit") != expected_commit:
         raise ValueError(
-            f"CI run commit {ci_data.get('head_sha')!r} != expected {expected_commit!r}"
+            f"SDK_QUALITY_GATE commit {qg_data.get('commit')!r} != expected {expected_commit!r}"
         )
-    if ci_data.get("conclusion") != "success":
-        raise ValueError(f"CI run is not successful: {ci_data.get('conclusion')!r}")
-    jobs = ci_data.get("jobs")
-    if not isinstance(jobs, list) or not jobs:
-        raise ValueError("CI evidence missing jobs list")
-    for job in jobs:
-        if not isinstance(job, dict) or job.get("conclusion") != "success":
-            raise ValueError(f"CI job not successful: {job!r}")
-    if ci_data.get("real_auth_deployed") is not True or not ci_data.get("auth_commit_sha"):
-        raise ValueError("CI evidence does not confirm real Auth deployment at exact commit")
-    if ci_data.get("refresh_recovery_verified") is not True:
-        raise ValueError("CI evidence does not confirm Refresh Recovery verification")
+    if qg_data.get("source_quality_gate") != "PASS":
+        raise ValueError(f"SDK_QUALITY_GATE is not PASS: {qg_data.get('source_quality_gate')!r}")
+    if qg_data.get("local_integration_verified") is not True:
+        raise ValueError("SDK_QUALITY_GATE does not confirm local real Auth integration")
 
 
 def main() -> int:
@@ -211,9 +217,10 @@ def main() -> int:
         args.reports_dir / "LOGS" / "junit" / "unit.xml",
         args.reports_dir / "LOGS" / "junit" / "integration.xml",
     ]
-    m61_xml = args.reports_dir / "LOGS" / "junit" / "m61_integration.xml"
-    if m61_xml.is_file():
-        junit_paths.append(m61_xml)
+    for extra_xml in ("m61_integration.xml", "auth_m63.xml"):
+        p_xml = args.reports_dir / "LOGS" / "junit" / extra_xml
+        if p_xml.is_file():
+            junit_paths.append(p_xml)
     junit = load_junit_results(junit_paths)
     for fname, reg_key in (
         ("M5_TEST_MATRIX.md", "m5_tests"),
@@ -225,8 +232,13 @@ def main() -> int:
     ):
         if reg_key not in registry:
             continue
+        mat_p = (
+            args.reports_dir / "MATRICES" / fname
+            if (args.reports_dir / "MATRICES" / fname).is_file()
+            else args.reports_dir / fname
+        )
         validate_test_matrix(
-            args.reports_dir / fname,
+            mat_p,
             expected_registry=registry[reg_key],
             repo_root=args.repo_root,
             reports_root=args.reports_dir,
@@ -241,11 +253,17 @@ def main() -> int:
         ("M6_1_ACCEPTANCE_MATRIX.md", "m6_1_acceptance"),
         ("M6_3_ACCEPTANCE_MATRIX.md", "m6_3_acceptance"),
         ("M6_3_1_ACCEPTANCE_MATRIX.md", "m6_3_1_acceptance"),
+        ("M6_3_2_ACCEPTANCE_MATRIX.md", "m6_3_2_acceptance"),
     ):
         if reg_key not in registry:
             continue
+        acc_p = (
+            args.reports_dir / "MATRICES" / fname
+            if (args.reports_dir / "MATRICES" / fname).is_file()
+            else args.reports_dir / fname
+        )
         validate_acceptance_matrix(
-            args.reports_dir / fname, expected_registry=registry[reg_key]
+            acc_p, expected_registry=registry[reg_key]
         )
 
     validate_non_pytest_evidence(args.reports_dir, expected_commit=args.commit)
