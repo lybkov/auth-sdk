@@ -123,7 +123,6 @@ def validate_test_matrix(
                 raise ValueError(
                     f"{matrix_path.name} ({row_id}): SUPERSEDED requires M6.3.2 basis"
                 )
-            seen_ids.append(row_id)
             continue
         if status != "PASS":
             raise ValueError(f"{matrix_path.name} ({row_id}): status is {status!r}, not PASS")
