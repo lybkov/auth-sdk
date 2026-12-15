@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..config import AuthConfig, SecretValue
 from ..exceptions import StorageError
+from ..models.session import LocalSession
 from ._redis_client import SyncRedisClient
 from .file import FileCredentialsStore
 from .redis import (
@@ -25,6 +31,94 @@ class CredentialsMigrationResult:
     target_path: Path
     app_id: str | None = None
     client_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StorageMigrationResult:
+    dry_run: bool
+    credentials_status: str  # "migrated" | "already_migrated" | "empty" | "would_migrate"
+    migrated_sessions: int
+    skipped_sessions: int
+    failed_sessions: int
+    verified: bool
+
+
+def migrate_storage(
+    source: Any,
+    target: Any,
+    *,
+    dry_run: bool = False,
+    session_ids: list[str] | None = None,
+    verify: bool = True,
+) -> StorageMigrationResult:
+    """Universal, idempotent, verifiable migration between any supported SDK stores.
+
+    Never deletes source data. Prevents dual-use by tracking migrated refresh digests.
+    """
+    cred_status = "empty"
+    if hasattr(source, "load") and hasattr(target, "load") and hasattr(target, "save"):
+        src_cred = source.load()
+        if src_cred is not None:
+            dst_cred = target.load()
+            if (
+                dst_cred is not None
+                and dst_cred.app_id == src_cred.app_id
+                and dst_cred.client_id == src_cred.client_id
+            ):
+                cred_status = "already_migrated"
+            elif dry_run:
+                cred_status = "would_migrate"
+            else:
+                target.save(src_cred)
+                if verify:
+                    check = target.load()
+                    if (
+                        check is None
+                        or check.app_id != src_cred.app_id
+                        or check.client_id != src_cred.client_id
+                    ):
+                        raise StorageError("migrated credentials verification failed")
+                cred_status = "migrated"
+
+    ids = session_ids
+    if ids is None and hasattr(source, "list_session_ids"):
+        ids = list(source.list_session_ids())
+
+    migrated = 0
+    skipped = 0
+    failed = 0
+    if ids and hasattr(source, "get") and hasattr(target, "get") and hasattr(target, "create"):
+        seen_refresh_digests: set[str] = set()
+        from .interfaces import refresh_token_digest
+
+        for sid in ids:
+            sess = source.get(sid)
+            if sess is None or sess.is_expired():
+                failed += 1
+                continue
+            if target.get(sid) is not None:
+                skipped += 1
+                continue
+            if sess.tokens.refresh_token:
+                dig = refresh_token_digest(sess.tokens.refresh_token)
+                if dig in seen_refresh_digests:
+                    skipped += 1
+                    continue
+                seen_refresh_digests.add(dig)
+            if not dry_run:
+                target.create(sess)
+                if verify and target.get(sid) is None:
+                    raise StorageError(f"migrated session verification failed: {sid}")
+            migrated += 1
+
+    return StorageMigrationResult(
+        dry_run=dry_run,
+        credentials_status=cred_status,
+        migrated_sessions=migrated,
+        skipped_sessions=skipped,
+        failed_sessions=failed,
+        verified=verify and not dry_run,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,11 +206,40 @@ def migrate_redis_sessions(
         key_prefix=target_prefix,
     )
 
+    legacy_aead: AESGCM | None = None
+    src_base = f"{source_prefix.rstrip(':')}:{src_ns}"
+    raw_session_key = client.execute("GET", f"{src_base}:session-key")
+    if raw_session_key is not None:
+        try:
+            key_doc = json.loads(
+                raw_session_key.decode("utf-8")
+                if isinstance(raw_session_key, bytes)
+                else str(raw_session_key)
+            )
+            secret_bytes: bytes | None = None
+            if encryption_key is not None:
+                secret_bytes = (
+                    encryption_key.get_secret_value().encode("utf-8")
+                    if isinstance(encryption_key, SecretValue)
+                    else bytes(encryption_key)
+                )
+            elif source_config.client_secret is not None:
+                secret_bytes = source_config.client_secret.get_secret_value().encode("utf-8")
+            if secret_bytes is not None:
+                fp = hashlib.sha256(b"auth-sdk-wrap-id-v1:" + secret_bytes).hexdigest()
+                blob = base64.b64decode(key_doc["wraps"][fp], validate=True)
+                kek = hashlib.sha256(b"auth-sdk-session-wrap-v1:" + secret_bytes).digest()
+                aad = (f"{src_base}:session-key:" + fp).encode("utf-8")
+                dek = AESGCM(kek).decrypt(blob[:12], blob[12:], aad)
+                legacy_aead = AESGCM(dek)
+        except Exception:
+            legacy_aead = None
+
     migrated = 0
     skipped = 0
     failed = 0
-    pattern = f"{source_prefix}:{src_ns}:sess:*"
-    prefix_len = len(f"{source_prefix}:{src_ns}:sess:")
+    pattern = f"{src_base}:sess:*"
+    prefix_len = len(f"{src_base}:sess:")
 
     try:
         cursor = "0"
@@ -146,12 +269,16 @@ def migrate_redis_sessions(
                     )
                     session = _decrypt_session(src_aead, session_id, doc_str)
                     if session is None:
-                        # Fallback if plaintext JSON was stored in a custom adapter
                         try:
                             data = json.loads(doc_str)
-                            if isinstance(data, dict) and "id" in data and "tokens" in data:
-                                from ..models.session import LocalSession
-
+                            if isinstance(data, dict) and "p" in data:
+                                active_aead = legacy_aead or src_aead
+                                blob = base64.b64decode(data["p"], validate=True)
+                                pt = active_aead.decrypt(
+                                    blob[:12], blob[12:], key.encode("utf-8")
+                                )
+                                session = LocalSession.from_dict(json.loads(pt.decode("utf-8")))
+                            elif isinstance(data, dict) and "id" in data and "tokens" in data:
                                 session = LocalSession.from_dict(data)
                         except Exception:
                             session = None

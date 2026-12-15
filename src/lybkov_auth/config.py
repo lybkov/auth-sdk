@@ -133,7 +133,12 @@ class AuthConfig:
     max_response_bytes: int = 262_144
     max_avatar_bytes: int = 5_242_880
     allow_private_network: bool = False
-    user_agent: str = "lybkov-auth/0.1.0"
+    allowed_local_hosts: tuple[str, ...] = ()
+    connect_timeout: float = 2.0
+    read_timeout: float = 5.0
+    write_timeout: float = 5.0
+    pool_timeout: float = 2.0
+    user_agent: str = "lybkov-auth/0.2.0"
     _allowed_algorithms: tuple[str, ...] = field(default=("RS256",), repr=False)
 
     def __post_init__(self) -> None:
@@ -193,6 +198,10 @@ class AuthConfig:
         for value, name, maximum in (
             (self.timeout, "timeout", 30.0),
             (self.access_timeout, "access_timeout", 1.5),
+            (self.connect_timeout, "connect_timeout", 30.0),
+            (self.read_timeout, "read_timeout", 30.0),
+            (self.write_timeout, "write_timeout", 30.0),
+            (self.pool_timeout, "pool_timeout", 30.0),
             (self.discovery_ttl_seconds, "discovery_ttl_seconds", 3600.0),
             (self.jwks_ttl_seconds, "jwks_ttl_seconds", 3600.0),
             (self.refresh_lock_ttl_seconds, "refresh_lock_ttl_seconds", 300.0),

@@ -121,7 +121,7 @@ if raw_rot then
   elseif tonumber(rot['lease_expires_at']) > now_ms then
     return 'busy'
   else
-    return 'stale'
+    redis.call('DEL', KEYS[2])
   end
 end
 if sess['d'] == cjson.null or sess['d'] ~= ARGV[1] then

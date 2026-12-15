@@ -207,7 +207,9 @@ class SessionManager:
             )
             if claim.status == "missing":
                 raise SessionNotFoundError("Session missing during refresh")
-            if claim.status in ("completed", "stale") and claim.session is not None:
+            if claim.status == "completed" and claim.session is not None:
+                return claim.session
+            if claim.status == "stale" and claim.session is not None:
                 return claim.session
             if claim.status == "acquired":
                 current = claim.session or session
@@ -380,7 +382,9 @@ class AsyncSessionManager:
             )
             if claim.status == "missing":
                 raise SessionNotFoundError("Session missing during refresh")
-            if claim.status in ("completed", "stale") and claim.session is not None:
+            if claim.status == "completed" and claim.session is not None:
+                return claim.session
+            if claim.status == "stale" and claim.session is not None:
                 return claim.session
             if claim.status == "acquired":
                 current = claim.session or session

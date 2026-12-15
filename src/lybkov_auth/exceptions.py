@@ -151,11 +151,12 @@ class AuthUnavailableError(AuthError):
     status_code = 503
 
 
-class RateLimitError(AuthError):
-    """Auth rate limit exceeded (HTTP 429)."""
+class RateLimitError(AuthUnavailableError):
+    """Auth rate limit exceeded (upstream HTTP 429 -> Fail Closed HTTP 503)."""
 
     code = "rate_limited"
-    status_code = 429
+    status_code = 503
+    upstream_status_code = 429
 
 
 class CompatibilityError(AuthError):

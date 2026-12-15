@@ -32,7 +32,7 @@ from ..models.diagnostics import (
 from ..transport import AsyncTransport, SyncTransport, extract_correlation_id
 
 SDK_NAME = "lybkov-auth"
-SDK_VERSION = "0.1.0"
+SDK_VERSION = "0.2.0"
 MIN_REPORT_INTERVAL_SECONDS = 30.0
 
 

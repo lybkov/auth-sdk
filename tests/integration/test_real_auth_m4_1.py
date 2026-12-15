@@ -174,9 +174,7 @@ async def test_real_auth_m4_1_end_to_end() -> None:
             auth.access.require("invalid-token-xyz")
 
     # Async client against real Auth M4.1
-    redis_store = (
-        AsyncRedisSessionStore(REAL_REDIS_URL, config=cfg) if REAL_REDIS_URL else None
-    )
+    redis_store = AsyncRedisSessionStore(REAL_REDIS_URL, config=cfg) if REAL_REDIS_URL else None
     try:
         async with AsyncAuthClient(cfg, session_store=redis_store) as async_auth:
             compat_a = await async_auth.initialize()

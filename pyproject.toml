@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lybkov-auth"
-version = "0.1.0"
-description = "Universal Python SDK for centralized Auth integration (OAuth/OIDC, online access validation, sessions, auto-registration, data deletion, diagnostics)"
+version = "0.2.0"
+description = "Universal Python SDK for centralized Auth integration (OAuth/OIDC, online access validation, sessions, auto-registration, framework & storage adapters)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,9 +14,26 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+fastapi = ["fastapi>=0.115,<1"]
+django = ["Django>=4.2,<6.2"]
+drf = ["djangorestframework>=3.15,<4", "Django>=4.2,<6.2"]
+redis = ["redis>=5,<7"]
+postgresql = ["psycopg[binary,pool]>=3.2,<4"]
+sqlalchemy = ["sqlalchemy>=2.0,<3"]
+all = [
+  "fastapi>=0.115,<1",
+  "Django>=4.2,<6.2",
+  "djangorestframework>=3.15,<4",
+  "redis>=5,<7",
+  "psycopg[binary,pool]>=3.2,<4",
+  "sqlalchemy>=2.0,<3",
+]
 dev = [
   "pytest>=8,<10",
   "pytest-asyncio>=0.24,<2",
+  "pytest-django>=4.9,<5",
+  "aiosqlite>=0.20,<1",
+  "greenlet>=3.1,<4",
   "ruff>=0.15,<1",
   "mypy>=1.19,<2",
   "build>=1.2,<2",
@@ -46,8 +63,12 @@ select = ["E", "F", "I", "S", "B", "UP", "RUF"]
 ignore = ["S101", "S105", "S106", "S112"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["B008", "B017", "E402", "F841", "S108", "S501"]
-"examples/**" = ["B008"]
+"tests/**" = ["B008", "B017", "E402", "F841", "RUF012", "S108", "S501"]
+"examples/**" = ["B008", "RUF012"]
+"src/lybkov_auth/adapters/django/migrations/**" = ["E501", "RUF012"]
+"src/lybkov_auth/adapters/django/models.py" = ["RUF012"]
+"src/lybkov_auth/storage/sqlite.py" = ["E501"]
+"src/lybkov_auth/storage/postgresql.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -59,6 +80,19 @@ no_implicit_optional = true
 show_error_codes = true
 mypy_path = "src"
 exclude = ["tests", "examples"]
+
+[[tool.mypy.overrides]]
+module = ["django.*", "rest_framework.*", "asgiref.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["lybkov_auth.adapters.django.*", "lybkov_auth.adapters.drf.*"]
+disallow_subclassing_any = false
+disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+module = ["lybkov_auth.adapters.fastapi.*"]
+disallow_untyped_decorators = false
 
 [tool.pytest.ini_options]
 addopts = "-q"

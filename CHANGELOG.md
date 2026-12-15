@@ -1,17 +1,21 @@
 # Changelog
 
+## 0.2.0 (2026-12-15)
+
+Unified M5.1 stabilization & M6 adapters release:
+
+### M5.1 Stabilization
+- **SEC-01:** IP-pinned `httpcore` sync/async network backends (`SSRFPinnedSyncBackend`, `SSRFPinnedAsyncBackend`) preventing DNS rebinding TOCTOU while preserving TLS SNI and certificate verification; proxy SSRF validation and `allowed_local_hosts`.
+- **SEC-02:** Streaming response size enforcement (`Content-Length`, wire bytes, and decompressed bytes) aborting oversized/chunked/gzip-bomb responses immediately without full memory buffering.
+- **NET-01:** Explicit `connect`, `read`, `write`, `pool` timeouts and overall wall-clock operation deadlines (`<= 1.5s` for `AccessValidator`, non-blocking async DNS via `loop.getaddrinfo`).
+- **NET-02:** Upstream HTTP `429` mapped to Fail-Closed `503` (`RateLimitError(AuthUnavailableError)`) preserving local sessions.
+- **Concurrency:** Expired Redis rotation lease takeover in `_LUA_BEGIN_ROTATION` and multiprocess crash/fencing tests.
+
+### M6 Adapters & Storage
+- **Optional Extras:** `fastapi`, `django`, `drf`, `redis`, `postgresql`, `sqlalchemy`, `all` keeping Core dependency-free.
+- **Framework Adapters:** `FastAPIAuth` (lifespan, middleware, `require_user`/`require_permission`/`require_role`, BFF `/auth/*` routes, WebSocket/SSE guard), Django (`AuthMiddleware` WSGI/ASGI, `AuthBackend`, decorators, CBV mixin, URLConf), DRF (`AuthAuthentication`, `IsAuthAuthenticated`, `HasAuthPermission`, `HasAuthRole`, `auth_exception_handler`).
+- **Storage Adapters:** `PostgreSQLStorage` / `AsyncPostgreSQLStorage` (`psycopg` 3), `SQLiteStorage` (WAL + `BEGIN IMMEDIATE`), `DjangoORMStorage` (models + migrations + db alias), `SQLAlchemyStorage` / `AsyncSQLAlchemyStorage` (Alembic metadata, external transaction safety), `StorageCipher` (AES-GCM), and universal `migrate_storage()`.
+
 ## 0.1.0 (2026-12-15)
 
-Initial release of `lybkov-auth` (`lybkov_auth`) for Auth M4.1 (Integration Contract 1.3, API v1):
-
-- Unified `AuthClient` (sync) and `AsyncAuthClient` (async) facades.
-- Configuration via `AuthConfig` and `LYBKOV_AUTH_*` environment variables.
-- OIDC Discovery, JWKS caching/rotation, and contract compatibility checking.
-- Automatic application registration, App Requests, Browser Connect Intent, well-known challenges, Ed25519 PoP exchange, credential recovery, and two-phase key rotation.
-- OAuth 2.0 / OIDC Authorization Code + PKCE `S256`, `state`/`nonce` validation, ID token verification, Refresh Token Rotation with distributed locking, revocation, introspection, RP-initiated logout, and Back-Channel Logout.
-- Fail-closed online access validation (`POST /api/v1/access/validate`, 1.5s timeout), RBAC role/permission helpers (`owner_only` / `multi_user`), and WebSocket/SSE periodic guard (`<= 5s`).
-- User profile (`UserInfo`), protected avatar fetching, and safe Auth profile URL generation.
-- Data Deletion Contract 1.0 module (capability registration, signed JWT request verification, replay protection, idempotency, status reporting, readiness probe).
-- Diagnostic Contract 1.0 module (auto/manual reporting, rate-limit compliance, well-known endpoint helper).
-- Pluggable storage adapters: In-Memory, File (`0o600`, `flock`, `O_NOFOLLOW`, `fsync`), and dependency-free RESP2 Redis (AEAD-encrypted sessions, atomic Lua rotation/locks).
-- Atomic, idempotent migration utilities from legacy `auth-sdk`.
+Initial Core release of `lybkov-auth`.
