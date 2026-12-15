@@ -47,27 +47,26 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
       - name: Create virtual environment from uv.lock
         run: |
+          uv venv --python ${{ matrix.python-version }} .venv
           uv sync --frozen --extra dev --extra all
-          uv pip check
+          uv pip check --python .venv/bin/python
 
       - name: Run Ruff
-        run: uv run --no-sync ruff check src tests examples
+        run: .venv/bin/python -m ruff check src tests examples
 
       - name: Run mypy strict
-        run: uv run --no-sync mypy --strict src/lybkov_auth
+        run: .venv/bin/python -m mypy --strict src/lybkov_auth
 
       - name: Run unit and M6 adapter/storage tests
-        run: uv run --no-sync pytest tests/unit -ra
+        run: .venv/bin/python -m pytest tests/unit -ra
 
       - name: Run Redis & PostgreSQL integration tests (and real Auth M4.1 if AUTH_REPO_TOKEN is set)
         env:
@@ -81,11 +80,11 @@ jobs:
           else
             echo "Note: AUTH_REPO_TOKEN secret is not configured in repository settings; running Redis/PostgreSQL integration suite."
           fi
-          uv run --no-sync pytest tests/integration -ra
+          .venv/bin/python -m pytest tests/integration -ra
 
       - name: Build wheel and sdist
         if: matrix.python-version == '3.11'
-        run: uv run --no-sync python -m build
+        run: .venv/bin/python -m build
 
       - name: Verify clean Core and extras installation
         if: matrix.python-version == '3.11'
@@ -96,7 +95,7 @@ jobs:
           uv venv /tmp/verify-sdist
           uv pip install --python /tmp/verify-sdist/bin/python dist/lybkov_auth-*.tar.gz
           /tmp/verify-sdist/bin/python -c "import lybkov_auth; print('SDIST OK', lybkov_auth.__version__)"
-          SDK_VER=$(uv run --no-sync python -c 'import lybkov_auth; print(lybkov_auth.__version__)')
+          SDK_VER=$(.venv/bin/python -c 'import lybkov_auth; print(lybkov_auth.__version__)')
           for extra in fastapi django drf redis postgresql sqlalchemy all; do
             uv venv "/tmp/verify-${extra}"
             uv pip install --python "/tmp/verify-${extra}/bin/python" "dist/lybkov_auth-${SDK_VER}-py3-none-any.whl[${extra}]"
