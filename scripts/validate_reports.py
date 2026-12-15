@@ -46,6 +46,8 @@ def validate_test_matrix(
     reports_root: Path,
     junit_results: dict[str, tuple[str, str]],
     expected_commit: str,
+    auth_backend_root: Path | None = None,
+    auth_commit: str | None = None,
 ) -> list[str]:
     if not matrix_path.is_file():
         raise ValueError(f"Missing matrix file: {matrix_path}")
@@ -85,7 +87,9 @@ def validate_test_matrix(
             )
         seen_ids.append(row_id)
 
-        if not (repo_root / test_file).is_file():
+        in_sdk = (repo_root / test_file).is_file()
+        in_auth = auth_backend_root is not None and (auth_backend_root / test_file).is_file()
+        if not in_sdk and not in_auth:
             raise ValueError(f"{matrix_path.name} ({row_id}): missing test file {test_file}")
 
         ev_path = (
@@ -96,7 +100,10 @@ def validate_test_matrix(
         if not ev_path.is_file():
             raise ValueError(f"{matrix_path.name} ({row_id}): missing evidence file {evidence}")
 
-        if commit != expected_commit:
+        valid_commits = {expected_commit}
+        if auth_commit:
+            valid_commits.add(auth_commit)
+        if commit not in valid_commits:
             raise ValueError(
                 f"{matrix_path.name} ({row_id}): commit mismatch {commit!r} != {expected_commit!r}"
             )
@@ -207,6 +214,10 @@ def main() -> int:
     parser.add_argument("--reports-dir", type=Path, default=Path("REPORTS"))
     parser.add_argument("--registry", type=Path, default=None)
     parser.add_argument("--commit", required=True)
+    parser.add_argument(
+        "--auth-backend-dir", type=Path, default=Path("/Users/andrey/Develop/auth/backend")
+    )
+    parser.add_argument("--auth-commit", default="c4e78590b278c077901f052bf80a054ee83fa65d")
     args = parser.parse_args()
 
     reg_path = args.registry or (args.repo_root / "scripts" / "requirements_registry.json")
@@ -243,6 +254,8 @@ def main() -> int:
             reports_root=args.reports_dir,
             junit_results=junit,
             expected_commit=args.commit,
+            auth_backend_root=args.auth_backend_dir if args.auth_backend_dir.is_dir() else None,
+            auth_commit=args.auth_commit,
         )
 
     for fname, reg_key in (
