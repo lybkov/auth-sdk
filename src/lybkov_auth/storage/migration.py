@@ -7,6 +7,7 @@ import hashlib
 import json
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -198,7 +199,6 @@ class RedisMigrationResult:
     lock_busy: bool = False
     lock_lost: bool = False
     already_done: bool = False
-    undecryptable_sessions: int = 0
     undecryptable_sessions: int = 0
 
 
@@ -413,11 +413,13 @@ def migrate_redis_sessions(
     target_namespace: str | None = None,
     encryption_key: SecretValue | bytes | None = None,
     lock_ttl_sec: int = _LOCK_TTL_SEC,
+    decode_session: Callable[[str, str, str], LocalSession | None] | None = None,
 ) -> RedisMigrationResult:
     """Idempotently move active AEAD-encrypted sessions under an owner-renewed Redis lock.
 
     Writes are lock-owned via atomic Lua. Source keys are deleted after a successful move so
-    deleted/revoked target sessions are not re-imported. Public kwargs remain backward compatible.
+    deleted/revoked target sessions are not re-imported. Optional ``decode_session(key, id, doc)``
+    converts app-specific legacy envelopes after built-in decoders fail.
     """
     dst_cfg = target_config or source_config
     src_ns = derive_namespace(source_config, source_namespace)
@@ -498,6 +500,11 @@ def migrate_redis_sessions(
                         src_aead=src_aead,
                         legacy_aead=legacy_aead,
                     )
+                    if session is None and decode_session is not None:
+                        try:
+                            session = decode_session(key, session_id, doc_str)
+                        except Exception:
+                            session = None
                     if session is None:
                         undecryptable += 1
                         continue

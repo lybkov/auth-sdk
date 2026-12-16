@@ -159,6 +159,41 @@ def test_undecryptable_preserved_expired_deleted() -> None:
         client.close()
 
 
+def test_decode_session_adapter() -> None:
+    redis_url = os.environ["REDIS_URL"]
+    cfg = _cfg()
+    key = os.urandom(32)
+    namespace = "m637-adapter"
+    client = SyncRedisClient(redis_url)
+    sid = "adapted-1"
+    try:
+        _clean(client, namespace, [sid])
+        raw_key = f"{SRC_PREFIX}:{namespace}:sess:{sid}"
+        client.execute("SET", raw_key, '{"custom":true}', "EX", 3600)
+
+        def decode(redis_key: str, session_id: str, doc: str) -> LocalSession | None:
+            if "custom" not in doc:
+                return None
+            return _session(session_id)
+
+        res = migrate_redis_sessions(
+            redis_url,
+            source_config=cfg,
+            target_config=cfg,
+            source_prefix=SRC_PREFIX,
+            target_prefix=DST_PREFIX,
+            source_namespace=namespace,
+            target_namespace=namespace,
+            encryption_key=key,
+            decode_session=decode,
+        )
+        assert res.migrated_sessions == 1
+        assert client.execute("EXISTS", raw_key) == 0
+    finally:
+        _clean(client, namespace, [sid])
+        client.close()
+
+
 def test_user_menu_dict_contract() -> None:
     user = UserContext(
         subject="sub-1",

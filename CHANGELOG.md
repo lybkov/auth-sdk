@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3 (2026-12-16)
+
+- **Migration decode adapter:** optional `decode_session(key, session_id, doc)` on `migrate_redis_sessions()` for app-specific legacy envelopes after built-in decoders; removed duplicate `undecryptable_sessions` field declaration.
+
 ## 0.3.2 (2026-12-16)
 
 - **Migration undecryptable safety:** `migrate_redis_sessions()` preserves undecryptable source keys (does not import them), deletes only expired sessions, and withholds the done marker while undecryptable records remain. Adds `undecryptable_sessions` on `RedisMigrationResult`.
