@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 (2026-12-16)
+
+- **Migration undecryptable safety:** `migrate_redis_sessions()` preserves undecryptable source keys (does not import them), deletes only expired sessions, and withholds the done marker while undecryptable records remain. Adds `undecryptable_sessions` on `RedisMigrationResult`.
+- **User menu contract:** `user_menu_dict()` exposes display name, role, avatar URL, and edit-profile URL for UI shells without coupling to OrbitUI.
+
 ## 0.3.1 (2026-12-16)
 
 - **Safe Redis session migration (M6.3.6):** `migrate_redis_sessions()` acquires an inter-process Redis lock, renews it as the owner, and performs atomic lock-checked Lua moves that delete source keys after transfer so deleted/revoked sessions are not re-imported. Crash recovery via lock TTL; permanent done marker when source is empty. Public API remains backward compatible (`lock_busy` / `lock_lost` / `already_done` defaults; optional `lock_ttl_sec`).

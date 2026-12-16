@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .adapters._bff import user_menu_dict, user_profile_dict
 from .async_client import AsyncAuthClient
 from .client import AuthClient
 from .config import PRODUCTION_ISSUER, AuthConfig, SecretValue
@@ -134,7 +135,7 @@ from .storage import (
     migrate_redis_sessions,
 )
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 __all__ = [
     "PRODUCTION_ISSUER",
@@ -263,4 +264,6 @@ __all__ = [
     "pkce_challenge",
     "sign_intent_pop_assertion",
     "sign_pop_assertion",
+    "user_menu_dict",
+    "user_profile_dict",
 ]

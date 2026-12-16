@@ -198,6 +198,8 @@ class RedisMigrationResult:
     lock_busy: bool = False
     lock_lost: bool = False
     already_done: bool = False
+    undecryptable_sessions: int = 0
+    undecryptable_sessions: int = 0
 
 
 def migrate_credentials_file(
@@ -436,6 +438,7 @@ def migrate_redis_sessions(
     migrated = 0
     skipped = 0
     failed = 0
+    undecryptable = 0
     lock_lost = False
 
     try:
@@ -495,23 +498,11 @@ def migrate_redis_sessions(
                         src_aead=src_aead,
                         legacy_aead=legacy_aead,
                     )
-                    if session is None or session.is_expired():
-                        del_res = client.execute(
-                            "EVAL",
-                            _LUA_DEL_SOURCE_OWNED,
-                            2,
-                            key,
-                            lock_key,
-                            owner,
-                        )
-                        if int(del_res or 0) == -1:
-                            lock_lost = True
-                            break
-                        failed += 1
+                    if session is None:
+                        undecryptable += 1
                         continue
 
-                    ttl = _ttl_ms(session.expires_at)
-                    if ttl <= 0:
+                    if session.is_expired() or _ttl_ms(session.expires_at) <= 0:
                         del_res = client.execute(
                             "EVAL",
                             _LUA_DEL_SOURCE_OWNED,
@@ -525,6 +516,8 @@ def migrate_redis_sessions(
                             break
                         skipped += 1
                         continue
+
+                    ttl = _ttl_ms(session.expires_at)
 
                     doc = _encrypt_session(dst_aead, session)
                     sub_key = (
@@ -565,7 +558,7 @@ def migrate_redis_sessions(
 
         if not lock_lost and not watchdog.lost.is_set():
             remaining = _legacy_key_count(client, pattern)
-            if remaining == 0:
+            if remaining == 0 and undecryptable == 0:
                 set_ok = client.execute("EVAL", _LUA_SET_DONE, 2, done_key, lock_key, owner)
                 if int(set_ok or 0) == -1:
                     lock_lost = True
@@ -577,6 +570,7 @@ def migrate_redis_sessions(
                         failed,
                         lock_lost=False,
                         already_done=True,
+                        undecryptable_sessions=undecryptable,
                     )
         elif watchdog.lost.is_set():
             lock_lost = True
@@ -592,4 +586,5 @@ def migrate_redis_sessions(
         skipped_sessions=skipped,
         failed_sessions=failed,
         lock_lost=lock_lost,
+        undecryptable_sessions=undecryptable,
     )

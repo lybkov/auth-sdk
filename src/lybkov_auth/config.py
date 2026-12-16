@@ -144,7 +144,7 @@ class AuthConfig:
     read_timeout: float = 5.0
     write_timeout: float = 5.0
     pool_timeout: float = 2.0
-    user_agent: str = "lybkov-auth/0.3.1"
+    user_agent: str = "lybkov-auth/0.3.2"
     _allowed_algorithms: tuple[str, ...] = field(default=("RS256",), repr=False)
 
     def __post_init__(self) -> None:

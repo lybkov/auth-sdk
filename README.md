@@ -1,4 +1,4 @@
-# lybkov-auth (`0.3.1`)
+# lybkov-auth (`0.3.2`)
 
 Universal Python SDK (`lybkov_auth`) for centralized Auth (`https://auth.lybkov.ru`, API `v1`, Integration Contract `1.4`, Refresh Recovery Contract `1.0`), with framework adapters (`FastAPI`, `Django`, `DRF`) and durable storage backends (`FileSessionStore`, `RedisSessionStore`, `PostgreSQLStorage`, `AsyncPostgreSQLStorage`, `SQLiteStorage`, `DjangoORMStorage`, `SQLAlchemyStorage`, `AsyncSQLAlchemyStorage`, plus `InMemorySessionStore` for local tests).
 

@@ -80,6 +80,7 @@ def user_profile_dict(user: UserContext) -> dict[str, Any]:
         "issuer": user.issuer,
         "name": user.name,
         "preferred_username": user.preferred_username,
+        "display_name": user.display_name,
         "email": user.email,
         "email_verified": user.email_verified,
         "picture": user.picture,
@@ -89,6 +90,37 @@ def user_profile_dict(user: UserContext) -> dict[str, Any]:
         "profile_version": user.profile_version,
         "updated_at": user.updated_at.isoformat() if user.updated_at else None,
         "profile_url": user.profile_url,
+    }
+
+
+def user_menu_dict(
+    user: UserContext,
+    *,
+    edit_profile_url: str | None = None,
+    avatar_url: str | None = None,
+    role_label: str | None = None,
+) -> dict[str, Any]:
+    """UI-oriented profile fields for application shells (name, role, avatar, edit, logout via app)."""
+    roles = list(user.roles)
+    label = role_label
+    if label is None:
+        if user.role == "owner" or "owner" in roles:
+            label = "Владелец"
+        elif user.role:
+            label = user.role
+        else:
+            label = "Учётная запись"
+    return {
+        "display_name": user.display_name,
+        "role": user.role,
+        "roles": roles,
+        "role_label": label,
+        "avatar_url": avatar_url if avatar_url is not None else user.picture,
+        "edit_profile_url": edit_profile_url
+        if edit_profile_url is not None
+        else user.profile_url,
+        "subject": user.subject,
+        "profile_version": user.profile_version,
     }
 
 
