@@ -1,4 +1,4 @@
-# lybkov-auth (`0.3.0`)
+# lybkov-auth (`0.3.1`)
 
 Universal Python SDK (`lybkov_auth`) for centralized Auth (`https://auth.lybkov.ru`, API `v1`, Integration Contract `1.4`, Refresh Recovery Contract `1.0`), with framework adapters (`FastAPI`, `Django`, `DRF`) and durable storage backends (`FileSessionStore`, `RedisSessionStore`, `PostgreSQLStorage`, `AsyncPostgreSQLStorage`, `SQLiteStorage`, `DjangoORMStorage`, `SQLAlchemyStorage`, `AsyncSQLAlchemyStorage`, plus `InMemorySessionStore` for local tests).
 
@@ -74,5 +74,5 @@ Refresh Recovery prevents token family loss if an application crashes or loses t
 
 - **Diagnostics:** `auth.diagnostics.send_report()` reports SDK health/version/metrics without leaking secrets or tokens.
 - **Data Deletion:** `auth.data_deletion.register_capability(...)` and webhook handlers process signed deletion requests idempotently with receipts.
-- **Migration (`0.2.1` / original `auth-sdk` -> `0.3.0`):** Existing `client_id`, `client_secret`, and `LocalSession` records are preserved; `token_generation` defaults to `1` for legacy sessions.
+- **Migration (`0.2.1` / original `auth-sdk` -> `0.3.1`):** Existing `client_id`, `client_secret`, and `LocalSession` records are preserved; `token_generation` defaults to `1` for legacy sessions. `migrate_redis_sessions()` uses an owner-renewed Redis lock and atomic Lua moves (no re-import of deleted/revoked sessions).
 - **Errors:** Transient `AuthUnavailableError` / `RateLimitError` preserve pending recovery operations with bounded exponential backoff + jitter; terminal `OAuthFlowError` / `SessionExpiredError` clean up the revoked local session.

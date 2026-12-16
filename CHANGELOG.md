@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (2026-12-16)
+
+- **Safe Redis session migration (M6.3.6):** `migrate_redis_sessions()` acquires an inter-process Redis lock, renews it as the owner, and performs atomic lock-checked Lua moves that delete source keys after transfer so deleted/revoked sessions are not re-imported. Crash recovery via lock TTL; permanent done marker when source is empty. Public API remains backward compatible (`lock_busy` / `lock_lost` / `already_done` defaults; optional `lock_ttl_sec`).
+
 ## 0.3.0 (2026-12-15)
 
 - **Refresh Recovery 1.0 (Integration Contract 1.4):** Automatic idempotent refresh token recovery across process crashes (`SIGKILL` / `os._exit`), timeouts, and HTTP `429`/`5xx` using `Idempotency-Key` and single-use `X-Refresh-Recovery-Proof` (`Ed25519` / `HS256`).
