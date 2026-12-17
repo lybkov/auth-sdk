@@ -13,7 +13,7 @@ from ..config import SecretValue
 from ..exceptions import ConfigurationError, StateConflictError, StateError
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
-from ..models.session import LocalSession
+from ..models.session import AuthorizationRequest, LocalSession
 from .crypto import StorageCipher
 from .interfaces import (
     RotationClaim,
@@ -89,6 +89,22 @@ def build_sqlalchemy_metadata() -> tuple[Any, dict[str, Any]]:
         sa.Column("payload", sa.Text, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     )
+    pending_auth = sa.Table(
+        "lybkov_auth_sa_pending_auth",
+        metadata,
+        sa.Column("namespace", sa.String(128), primary_key=True),
+        sa.Column("state", sa.String(255), primary_key=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False, index=True),
+        sa.Column("payload", sa.Text, nullable=False),
+    )
+    backchannel = sa.Table(
+        "lybkov_auth_sa_backchannel",
+        metadata,
+        sa.Column("namespace", sa.String(128), primary_key=True),
+        sa.Column("jti", sa.String(255), primary_key=True),
+        sa.Column("status", sa.String(32), nullable=False),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False, index=True),
+    )
     tables = {
         "credentials": credentials,
         "sessions": sessions,
@@ -96,6 +112,8 @@ def build_sqlalchemy_metadata() -> tuple[Any, dict[str, Any]]:
         "locks": locks,
         "deletion_jti": deletion_jti,
         "deletion_receipts": deletion_receipts,
+        "pending_auth": pending_auth,
+        "backchannel": backchannel,
     }
     return metadata, tables
 
@@ -908,3 +926,336 @@ class AsyncSQLAlchemyStorage:
                     tr.c.completed.is_(False),
                 )
             )
+
+    # --- AsyncPendingAuthorizationStore ---
+    async def put(self, request: AuthorizationRequest) -> None:
+        t = self._tables["pending_auth"]
+        now = utcnow()
+        encoded = self._cipher.encrypt_text(
+            json.dumps(request.to_dict(), separators=(",", ":")),
+            aad=f"pending:{self.namespace}:{request.state}",
+        )
+        async with self._session() as db:
+            await db.execute(
+                t.delete().where(t.c.namespace == self.namespace, t.c.expires_at <= now)
+            )
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        t.insert().values(
+                            namespace=self.namespace,
+                            state=request.state,
+                            expires_at=request.expires_at,
+                            payload=encoded,
+                        )
+                    )
+            except self._sa.exc.IntegrityError:
+                raise StateError("authorization state collision") from None
+
+    async def consume(self, state: str) -> AuthorizationRequest | None:
+        t = self._tables["pending_auth"]
+        now = utcnow()
+        async with self._session() as db:
+            res = await db.execute(
+                self._sa.select(t.c.payload, t.c.expires_at)
+                .where(t.c.namespace == self.namespace, t.c.state == state)
+                .with_for_update()
+            )
+            row = res.first()
+            if row is None:
+                return None
+            await db.execute(
+                t.delete().where(t.c.namespace == self.namespace, t.c.state == state)
+            )
+            if _as_utc(row[1]) <= now:
+                return None
+            raw = self._cipher.decrypt_text(
+                str(row[0]), aad=f"pending:{self.namespace}:{state}"
+            )
+            req = AuthorizationRequest.from_dict(json.loads(raw))
+            return None if req.is_expired(now) else req
+
+    # --- AsyncBackChannelOperationStore ---
+    async def begin(self, jti: str, expires_at: datetime) -> str:
+        t = self._tables["backchannel"]
+        now = utcnow()
+        async with self._session() as db:
+            await db.execute(
+                t.delete().where(t.c.namespace == self.namespace, t.c.expires_at <= now)
+            )
+            res = await db.execute(
+                self._sa.select(t.c.status, t.c.expires_at)
+                .where(t.c.namespace == self.namespace, t.c.jti == jti)
+                .with_for_update()
+            )
+            row = res.first()
+            if row is not None and _as_utc(row[1]) > now:
+                return str(row[0])
+            if row is not None:
+                await db.execute(
+                    t.delete().where(t.c.namespace == self.namespace, t.c.jti == jti)
+                )
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        t.insert().values(
+                            namespace=self.namespace,
+                            jti=jti,
+                            status="in_progress",
+                            expires_at=expires_at,
+                        )
+                    )
+                return "started"
+            except self._sa.exc.IntegrityError:
+                again = await db.execute(
+                    self._sa.select(t.c.status).where(
+                        t.c.namespace == self.namespace, t.c.jti == jti
+                    )
+                )
+                arow = again.first()
+                return str(arow[0]) if arow is not None else "in_progress"
+
+    async def complete(self, jti: str) -> None:
+        t = self._tables["backchannel"]
+        async with self._session() as db:
+            await db.execute(
+                t.update()
+                .where(t.c.namespace == self.namespace, t.c.jti == jti)
+                .values(status="completed")
+            )
+
+    async def abandon(self, jti: str) -> None:
+        t = self._tables["backchannel"]
+        async with self._session() as db:
+            await db.execute(
+                t.delete().where(
+                    t.c.namespace == self.namespace,
+                    t.c.jti == jti,
+                    t.c.status == "in_progress",
+                )
+            )
+
+    # --- AsyncDataDeletionStore ---
+    async def consume_jti(self, jti: str, expires_at: datetime) -> bool:
+        t = self._tables["deletion_jti"]
+        now = utcnow()
+        async with self._session() as db:
+            await db.execute(
+                t.delete().where(t.c.namespace == self.namespace, t.c.expires_at <= now)
+            )
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        t.insert().values(
+                            namespace=self.namespace,
+                            jti=jti,
+                            expires_at=expires_at,
+                        )
+                    )
+                return True
+            except self._sa.exc.IntegrityError:
+                return False
+
+    async def get_receipt(self, request_id: str) -> dict[str, object] | None:
+        t = self._tables["deletion_receipts"]
+        async with self._session() as db:
+            res = await db.execute(
+                self._sa.select(t.c.payload).where(
+                    t.c.namespace == self.namespace, t.c.request_id == request_id
+                )
+            )
+            row = res.first()
+            if row is None:
+                return None
+            raw = self._cipher.decrypt_text(
+                str(row[0]), aad=f"del:{self.namespace}:{request_id}"
+            )
+            data = json.loads(raw)
+            return dict(data) if isinstance(data, dict) else None
+
+    async def save_receipt(self, request_id: str, receipt: dict[str, object]) -> None:
+        t = self._tables["deletion_receipts"]
+        encoded = self._cipher.encrypt_text(
+            json.dumps(receipt, sort_keys=True),
+            aad=f"del:{self.namespace}:{request_id}",
+        )
+        async with self._session() as db:
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        t.insert().values(
+                            namespace=self.namespace,
+                            request_id=request_id,
+                            payload=encoded,
+                            created_at=utcnow(),
+                        )
+                    )
+            except self._sa.exc.IntegrityError:
+                pass
+
+    # --- AsyncDistributedLock ---
+    async def acquire(self, key: str, owner: str, ttl_seconds: float) -> bool:
+        t = self._tables["locks"]
+        now = utcnow()
+        exp = now + timedelta(seconds=ttl_seconds)
+        async with self._session() as db:
+            await db.execute(
+                t.delete().where(
+                    t.c.namespace == self.namespace,
+                    t.c.lock_key == key,
+                    t.c.expires_at <= now,
+                )
+            )
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        t.insert().values(
+                            namespace=self.namespace,
+                            lock_key=key,
+                            owner=owner,
+                            expires_at=exp,
+                        )
+                    )
+                return True
+            except self._sa.exc.IntegrityError:
+                return False
+
+    async def release(self, key: str, owner: str) -> bool:
+        t = self._tables["locks"]
+        async with self._session() as db:
+            cur = await db.execute(
+                t.delete().where(
+                    t.c.namespace == self.namespace,
+                    t.c.lock_key == key,
+                    t.c.owner == owner,
+                )
+            )
+            return int(cur.rowcount or 0) == 1
+
+    # --- Async Credentials ---
+    async def load_credentials(self) -> RegistrationState | None:
+        t = self._tables["credentials"]
+        async with self._session() as db:
+            res = await db.execute(
+                self._sa.select(t.c.payload).where(t.c.namespace == self.namespace)
+            )
+            row = res.first()
+            if row is None:
+                return None
+            raw = self._cipher.decrypt_text(str(row[0]), aad=f"cred:{self.namespace}")
+            return RegistrationState.from_storage_dict(json.loads(raw))
+
+    async def save_credentials(
+        self, state: RegistrationState, *, expected_version: int | None = None
+    ) -> None:
+        t = self._tables["credentials"]
+        async with self._session() as db:
+            res = await db.execute(
+                self._sa.select(t.c.version)
+                .where(t.c.namespace == self.namespace)
+                .with_for_update()
+            )
+            row = res.first()
+            prev_ver = int(row[0]) if row is not None else 0
+            if expected_version is not None and prev_ver != expected_version:
+                raise StateConflictError("credentials state version conflict")
+            state.version = prev_ver + 1
+            encoded = self._cipher.encrypt_text(
+                json.dumps(state.to_storage_dict(), sort_keys=True),
+                aad=f"cred:{self.namespace}",
+            )
+            if row is None:
+                await db.execute(
+                    t.insert().values(
+                        namespace=self.namespace,
+                        version=state.version,
+                        payload=encoded,
+                        updated_at=utcnow(),
+                    )
+                )
+            else:
+                cur = await db.execute(
+                    t.update()
+                    .where(t.c.namespace == self.namespace, t.c.version == prev_ver)
+                    .values(version=state.version, payload=encoded, updated_at=utcnow())
+                )
+                if int(cur.rowcount or 0) != 1:
+                    raise StateConflictError("credentials state concurrent update conflict")
+
+    async def update_credentials(
+        self, updater: Callable[[RegistrationState | None], RegistrationState]
+    ) -> RegistrationState:
+        t = self._tables["credentials"]
+        async with self._session() as db:
+            res = await db.execute(
+                self._sa.select(t.c.version, t.c.payload)
+                .where(t.c.namespace == self.namespace)
+                .with_for_update()
+            )
+            row = res.first()
+            current: RegistrationState | None = None
+            prev_ver = 0
+            if row is not None:
+                prev_ver = int(row[0])
+                raw = self._cipher.decrypt_text(str(row[1]), aad=f"cred:{self.namespace}")
+                current = RegistrationState.from_storage_dict(json.loads(raw))
+            updated = updater(current)
+            updated.version = prev_ver + 1
+            encoded = self._cipher.encrypt_text(
+                json.dumps(updated.to_storage_dict(), sort_keys=True),
+                aad=f"cred:{self.namespace}",
+            )
+            if row is None:
+                await db.execute(
+                    t.insert().values(
+                        namespace=self.namespace,
+                        version=updated.version,
+                        payload=encoded,
+                        updated_at=utcnow(),
+                    )
+                )
+            else:
+                cur = await db.execute(
+                    t.update()
+                    .where(t.c.namespace == self.namespace, t.c.version == prev_ver)
+                    .values(version=updated.version, payload=encoded, updated_at=utcnow())
+                )
+                if int(cur.rowcount or 0) != 1:
+                    raise StateConflictError("credentials state concurrent update conflict")
+            return updated
+
+    def credentials_store(self) -> AsyncSQLAlchemyCredentialsStore:
+        """Return an AsyncCredentialsStore adapter backed by this AsyncSQLAlchemyStorage."""
+        return AsyncSQLAlchemyCredentialsStore(self)
+
+    async def purge_expired(self) -> int:
+        now = utcnow()
+        async with self._session() as db:
+            total = 0
+            for key in ("sessions", "locks", "deletion_jti", "pending_auth", "backchannel"):
+                t = self._tables[key]
+                cur = await db.execute(
+                    t.delete().where(t.c.namespace == self.namespace, t.c.expires_at <= now)
+                )
+                total += int(cur.rowcount or 0)
+            return total
+
+
+class AsyncSQLAlchemyCredentialsStore:
+    """AsyncCredentialsStore adapter backed by AsyncSQLAlchemyStorage."""
+
+    def __init__(self, storage: AsyncSQLAlchemyStorage) -> None:
+        self._storage = storage
+
+    async def load(self) -> RegistrationState | None:
+        return await self._storage.load_credentials()
+
+    async def save(
+        self, state: RegistrationState, *, expected_version: int | None = None
+    ) -> None:
+        await self._storage.save_credentials(state, expected_version=expected_version)
+
+    async def update(
+        self, updater: Callable[[RegistrationState | None], RegistrationState]
+    ) -> RegistrationState:
+        return await self._storage.update_credentials(updater)

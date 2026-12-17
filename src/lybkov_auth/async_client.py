@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from .sessions.manager import AsyncSessionManager
 from .storage.file import FileCredentialsStore
 from .storage.interfaces import (
     AsyncBackChannelOperationStore,
+    AsyncCredentialsStore,
     AsyncDataDeletionStore,
     AsyncDistributedLock,
     AsyncPendingAuthorizationStore,
@@ -43,8 +45,8 @@ from .transport import AsyncTransport
 
 
 def _resolve_credentials_store(
-    config: AuthConfig, credentials_store: CredentialsStore | None
-) -> CredentialsStore:
+    config: AuthConfig, credentials_store: CredentialsStore | AsyncCredentialsStore | None
+) -> CredentialsStore | AsyncCredentialsStore:
     if credentials_store is not None:
         return credentials_store
     if config.credentials_store is not None:
@@ -63,13 +65,13 @@ def _resolve_session_store(
 
 
 class AsyncAuthClient:
-    """Asynchronous universal client for Auth M4.1 (API v1, Integration Contract 1.3)."""
+    """Asynchronous universal client for Auth M4.1 (API v1, Integration Contract 1.4)."""
 
     def __init__(
         self,
         config: AuthConfig,
         *,
-        credentials_store: CredentialsStore | None = None,
+        credentials_store: CredentialsStore | AsyncCredentialsStore | None = None,
         session_store: AsyncSessionStore | None = None,
         pending_store: AsyncPendingAuthorizationStore | None = None,
         backchannel_store: AsyncBackChannelOperationStore | None = None,
@@ -79,12 +81,14 @@ class AsyncAuthClient:
     ) -> None:
         self._lock = threading.RLock()
         self._credentials_store = _resolve_credentials_store(config, credentials_store)
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            initial_state = self._credentials_store.load()
-        else:
-            initial_state = None
+        initial_state: RegistrationState | None = None
+        if not inspect.iscoroutinefunction(self._credentials_store.load):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                loaded = self._credentials_store.load()
+                if isinstance(loaded, RegistrationState):
+                    initial_state = loaded
         effective = (
             apply_state_to_config(config, initial_state) if initial_state is not None else config
         )
@@ -139,7 +143,12 @@ class AsyncAuthClient:
         return self._config
 
     def sync_state(self) -> None:
-        state = self._credentials_store.load()
+        state = self.credentials.load()
+        if state is not None and state.client_id and state.version != self._applied_version:
+            self._apply_state(state)
+
+    async def async_sync_state(self) -> None:
+        state = await self.credentials.aload()
         if state is not None and state.client_id and state.version != self._applied_version:
             self._apply_state(state)
 
@@ -174,7 +183,7 @@ class AsyncAuthClient:
         start_periodic_diagnostics: bool = False,
     ) -> CompatibilityReport:
         """Load persisted credentials, fetch OIDC Discovery, and verify compatibility."""
-        self.sync_state()
+        await self.async_sync_state()
         report = await self.discovery.check_compatibility(
             raise_on_incompatible=raise_on_incompatible if check_compatibility else False
         )

@@ -217,6 +217,7 @@ def _begin_authorization(
     prompt: str | None,
     max_age: int | None,
     acr_values: str | None,
+    return_to: str | None = None,
 ) -> tuple[str, AuthorizationRequest]:
     moment = utcnow()
     target_redirect = redirect_uri or config.redirect_uri
@@ -240,6 +241,7 @@ def _begin_authorization(
         scopes=selected_scopes,
         created_at=moment,
         expires_at=moment + timedelta(seconds=config.state_ttl_seconds),
+        return_to=return_to,
     )
     params: dict[str, str] = {
         "client_id": config.effective_client_id,
@@ -308,6 +310,7 @@ class OAuthClient:
         prompt: str | None = None,
         max_age: int | None = None,
         acr_values: str | None = None,
+        return_to: str | None = None,
     ) -> tuple[str, AuthorizationRequest]:
         discovery = self._discovery.get_discovery()
         url, req = _begin_authorization(
@@ -321,6 +324,7 @@ class OAuthClient:
             prompt=prompt,
             max_age=max_age,
             acr_values=acr_values,
+            return_to=return_to,
         )
         self._pending.put(req)
         return url, req
@@ -367,6 +371,7 @@ class OAuthClient:
             tokens=tokens,
             id_token=id_claims,
             user=_user_from_id_claims(id_claims, self.config),
+            return_to=pending.return_to,
         )
 
     def supports_refresh_recovery(self) -> bool:
@@ -534,6 +539,7 @@ class AsyncOAuthClient:
         prompt: str | None = None,
         max_age: int | None = None,
         acr_values: str | None = None,
+        return_to: str | None = None,
     ) -> tuple[str, AuthorizationRequest]:
         discovery = await self._discovery.get_discovery()
         url, req = _begin_authorization(
@@ -547,6 +553,7 @@ class AsyncOAuthClient:
             prompt=prompt,
             max_age=max_age,
             acr_values=acr_values,
+            return_to=return_to,
         )
         await self._pending.put(req)
         return url, req
@@ -593,6 +600,7 @@ class AsyncOAuthClient:
             tokens=tokens,
             id_token=id_claims,
             user=_user_from_id_claims(id_claims, self.config),
+            return_to=pending.return_to,
         )
 
     async def supports_refresh_recovery(self) -> bool:

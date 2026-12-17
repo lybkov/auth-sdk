@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from ._version import __version__
 from .exceptions import ConfigurationError
 
 PRODUCTION_ISSUER = "https://auth.lybkov.ru"
@@ -99,7 +100,7 @@ class AuthConfig:
     data_deletion_handler_uri: str | None = None
     scopes: tuple[str, ...] = ("openid", "profile")
     permissions: tuple[tuple[str, str], ...] = ()
-    access_mode: Literal["owner_only", "multi_user"] = "multi_user"
+    access_mode: Literal["owner_only", "owner-only", "multi_user", "multi-user"] = "multi_user"
     credentials_store: str | Path | None = None
     session_store: str | None = None
     diagnostics_enabled: bool = True
@@ -144,7 +145,7 @@ class AuthConfig:
     read_timeout: float = 5.0
     write_timeout: float = 5.0
     pool_timeout: float = 2.0
-    user_agent: str = "lybkov-auth/0.3.3"
+    user_agent: str = f"lybkov-auth/{__version__}"
     _allowed_algorithms: tuple[str, ...] = field(default=("RS256",), repr=False)
 
     def __post_init__(self) -> None:
@@ -186,8 +187,11 @@ class AuthConfig:
 
         if not self.scopes or any(not scope or " " in scope for scope in self.scopes):
             raise ConfigurationError("scopes must be non-empty strings without spaces")
-        if self.access_mode not in _ACCESS_MODES:
+        normalized_access_mode = self.access_mode.replace("-", "_")
+        if normalized_access_mode not in _ACCESS_MODES:
             raise ConfigurationError("access_mode must be 'owner_only' or 'multi_user'")
+        if normalized_access_mode != self.access_mode:
+            object.__setattr__(self, "access_mode", normalized_access_mode)
 
         if (
             self.token_endpoint_auth_method != "none"

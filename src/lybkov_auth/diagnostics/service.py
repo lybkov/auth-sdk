@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import httpx
 
+from .._version import __version__
 from ..config import AuthConfig, SecretValue
 from ..exceptions import (
     AuthError,
@@ -32,7 +33,7 @@ from ..models.diagnostics import (
 from ..transport import AsyncTransport, SyncTransport, extract_correlation_id
 
 SDK_NAME = "lybkov-auth"
-SDK_VERSION = "0.2.1"
+SDK_VERSION = __version__
 MIN_REPORT_INTERVAL_SECONDS = 30.0
 
 
@@ -133,7 +134,7 @@ class _DiagnosticsState:
             application_version=self.config.application_version,
             sdk=SdkInfo(name=SDK_NAME, version=SDK_VERSION),
             auth_api_version="v1",
-            integration_contract_version="1.3",
+            integration_contract_version="1.4",
             registration_contract_version="1.0",
             data_deletion_contract_version="1.0" if del_enabled else None,
             capabilities=caps,

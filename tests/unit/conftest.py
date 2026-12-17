@@ -89,7 +89,7 @@ def discovery_payload(issuer: str = TEST_ISSUER, **extra: Any) -> dict[str, Any]
             "none",
         ],
         "auth_api_version": "v1",
-        "auth_integration_contract_version": "1.3",
+        "auth_integration_contract_version": "1.4",
         "auth_diagnostic_contract_version": "1.0",
         "auth_data_deletion_contract_version": "1.0",
     }

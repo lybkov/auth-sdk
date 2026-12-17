@@ -18,13 +18,27 @@ from ..exceptions import (
 from ..models.registration import normalize_origin
 from ..models.user import UserContext
 
+_ALLOWED_PROMPTS = frozenset({"none", "login", "consent", "select_account"})
+
+
+def validate_prompt(prompt: str | None) -> str | None:
+    """Validate OIDC prompt parameter against standard OIDC values."""
+    if not prompt:
+        return None
+    tokens = prompt.strip().split()
+    if not tokens or any(tok not in _ALLOWED_PROMPTS for tok in tokens):
+        return None
+    if "none" in tokens and len(tokens) > 1:
+        return None
+    return " ".join(tokens)
+
 
 def validate_return_url(return_to: str | None, config: AuthConfig) -> str:
     """Validate return_to against open-redirect attacks."""
     if not return_to:
         return "/"
     candidate = return_to.strip()
-    if any(ord(c) < 32 or ord(c) == 127 for c in candidate):
+    if not candidate or any(ord(c) < 32 or ord(c) == 127 for c in candidate):
         return "/"
     if (
         candidate.startswith("/")
@@ -33,11 +47,13 @@ def validate_return_url(return_to: str | None, config: AuthConfig) -> str:
         and "\\" not in candidate.split("?", 1)[0].split("#", 1)[0]
     ):
         return candidate
+    parsed = urlsplit(candidate)
+    if parsed.username or parsed.password or "\\" in parsed.netloc or "\\" in parsed.path:
+        return "/"
     if config.application_url:
         with suppress(Exception):
             if normalize_origin(candidate) == normalize_origin(config.application_url):
                 return candidate
-    parsed = urlsplit(candidate)
     if config.redirect_uri:
         with suppress(Exception):
             if normalize_origin(candidate) == normalize_origin(config.redirect_uri):
@@ -100,7 +116,7 @@ def user_menu_dict(
     avatar_url: str | None = None,
     role_label: str | None = None,
 ) -> dict[str, Any]:
-    """UI-oriented profile fields for application shells (name, role, avatar, edit, logout via app)."""
+    """UI-oriented profile fields for application shells (name, role, avatar, edit, logout)."""
     roles = list(user.roles)
     label = role_label
     if label is None:
@@ -157,6 +173,16 @@ def registration_status_dict(
 def safe_registration_status(auth_client: Any) -> dict[str, Any]:
     try:
         state = auth_client.credentials.load()
+        return registration_status_dict(auth_client.config, state)
+    except AuthUnavailableError:
+        return registration_status_dict(auth_client.config, None, unavailable=True)
+    except RegistrationError as exc:
+        return registration_status_dict(auth_client.config, None, last_error=exc.code)
+
+
+async def async_safe_registration_status(auth_client: Any) -> dict[str, Any]:
+    try:
+        state = await auth_client.credentials.aload()
         return registration_status_dict(auth_client.config, state)
     except AuthUnavailableError:
         return registration_status_dict(auth_client.config, None, unavailable=True)

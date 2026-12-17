@@ -22,12 +22,13 @@ class AuthorizationRequest:
     scopes: tuple[str, ...]
     created_at: datetime
     expires_at: datetime
+    return_to: str | None = None
 
     def is_expired(self, now: datetime | None = None) -> bool:
         return (now or utcnow()) >= self.expires_at
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "state": self.state,
             "nonce": self.nonce,
             "code_verifier": self.code_verifier,
@@ -37,6 +38,9 @@ class AuthorizationRequest:
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
         }
+        if self.return_to is not None:
+            payload["return_to"] = self.return_to
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> AuthorizationRequest:
@@ -44,6 +48,7 @@ class AuthorizationRequest:
         expires_at = parse_datetime(payload.get("expires_at"))
         if created_at is None or expires_at is None:
             raise ValueError("invalid authorization request timestamps")
+        raw_return_to = payload.get("return_to")
         return cls(
             state=str(payload["state"]),
             nonce=str(payload["nonce"]),
@@ -53,6 +58,7 @@ class AuthorizationRequest:
             scopes=tuple(str(s) for s in (payload.get("scopes") or ())),
             created_at=created_at,
             expires_at=expires_at,
+            return_to=str(raw_return_to) if isinstance(raw_return_to, str) else None,
         )
 
 
@@ -61,6 +67,7 @@ class AuthorizationResult:
     tokens: OAuthTokens
     id_token: IdTokenClaims | None
     user: UserContext
+    return_to: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

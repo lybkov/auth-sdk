@@ -10,9 +10,11 @@ from .django_orm import DjangoORMStorage
 from .file import FileCredentialsStore, FileRegistrationStore, FileSessionStore
 from .interfaces import (
     AsyncBackChannelOperationStore,
+    AsyncCredentialsStore,
     AsyncDataDeletionStore,
     AsyncDistributedLock,
     AsyncPendingAuthorizationStore,
+    AsyncRegistrationStore,
     AsyncReplayGuard,
     AsyncSessionStore,
     BackChannelOperationStore,
@@ -66,11 +68,17 @@ from .redis import (
     RedisReplayGuard,
     RedisSessionStore,
 )
-from .sqlalchemy import AsyncSQLAlchemyStorage, SQLAlchemyStorage, build_sqlalchemy_metadata
+from .sqlalchemy import (
+    AsyncSQLAlchemyCredentialsStore,
+    AsyncSQLAlchemyStorage,
+    SQLAlchemyStorage,
+    build_sqlalchemy_metadata,
+)
 from .sqlite import SQLiteStorage
 
 __all__ = [
     "AsyncBackChannelOperationStore",
+    "AsyncCredentialsStore",
     "AsyncDataDeletionStore",
     "AsyncDistributedLock",
     "AsyncInMemoryBackChannelStore",
@@ -88,7 +96,9 @@ __all__ = [
     "AsyncRedisPendingAuthorizationStore",
     "AsyncRedisReplayGuard",
     "AsyncRedisSessionStore",
+    "AsyncRegistrationStore",
     "AsyncReplayGuard",
+    "AsyncSQLAlchemyCredentialsStore",
     "AsyncSQLAlchemyStorage",
     "AsyncSessionStore",
     "BackChannelOperationStore",

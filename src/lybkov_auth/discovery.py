@@ -24,11 +24,11 @@ from .transport import AsyncTransport, SyncTransport, extract_correlation_id, va
 
 SUPPORTED_API_VERSION = "v1"
 SUPPORTED_INTEGRATION_CONTRACT_MAJOR = 1
-SUPPORTED_INTEGRATION_CONTRACT_MINOR = 3
+SUPPORTED_INTEGRATION_CONTRACT_MINOR = 4
 
 
 def validate_discovery(payload: Mapping[str, Any], config: AuthConfig) -> dict[str, Any]:
-    """Validate OIDC Discovery document against Auth Integration Contract 1.3 and SSRF rules."""
+    """Validate OIDC Discovery document against Auth Integration Contract 1.4 and SSRF rules."""
     if payload.get("issuer") != config.issuer:
         raise ResponseValidationError("Discovery issuer mismatch")
     for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
@@ -144,7 +144,7 @@ def check_contract_compatibility(
                 reason=f"Incompatible integration contract major version: {ic_str}",
             )
         if minor < SUPPORTED_INTEGRATION_CONTRACT_MINOR:
-            warnings.append(f"Older integration contract {ic_str} (< 1.3)")
+            warnings.append(f"Older integration contract {ic_str} (< 1.4)")
             return CompatibilityReport(
                 status="partial",
                 issuer=issuer,

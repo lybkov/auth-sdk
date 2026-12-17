@@ -1,6 +1,6 @@
 # Интеграция с FastAPI (`lybkov-auth[fastapi]`)
 
-> **Самодостаточная инструкция:** Содержит всё необходимое для подключения FastAPI-приложения к центральному Auth (`https://auth.lybkov.ru`, API v1, Integration Contract 1.3).
+> **Самодостаточная инструкция:** Содержит всё необходимое для подключения FastAPI-приложения к центральному Auth (`https://auth.lybkov.ru`, API v1, Integration Contract 1.4).
 
 ## 1. Установка
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -18,7 +19,7 @@ from ..exceptions import (
     extract_error_code,
 )
 from ..models.registration import ExchangedCredentials, RegistrationState
-from ..storage.interfaces import CredentialsStore
+from ..storage.interfaces import AsyncCredentialsStore, CredentialsStore
 from ..transport import AsyncTransport, SyncTransport, extract_correlation_id
 from .pop import (
     generate_instance_keypair,
@@ -89,28 +90,48 @@ def _extract_exchanged(data: Mapping[str, Any]) -> ExchangedCredentials:
     )
 
 
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
 class _CredentialsLogic:
     """Shared state and payload logic for sync and async CredentialsManager."""
 
     def __init__(
         self,
         config: AuthConfig,
-        store: CredentialsStore,
+        store: CredentialsStore | AsyncCredentialsStore,
         on_state_updated: Callable[[RegistrationState], None] | None = None,
     ) -> None:
         self.config = config
-        self.store = store
+        self.store: Any = store
         self._on_state_updated = on_state_updated
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
 
     def load_state(self) -> RegistrationState | None:
-        return self.store.load()
+        res = self.store.load()
+        if inspect.isawaitable(res):
+            if hasattr(res, "close"):
+                res.close()
+            raise CredentialsError("Synchronous load() cannot be used with AsyncCredentialsStore")
+        return cast(RegistrationState | None, res)
+
+    async def aload_state(self) -> RegistrationState | None:
+        return cast(RegistrationState | None, await _maybe_await(self.store.load()))
 
     def verify_credentials(self) -> bool:
         """Verify locally stored credentials without exposing secrets."""
-        state = self.store.load()
+        return self._check_state(self.load_state())
+
+    async def averify_credentials(self) -> bool:
+        """Verify locally stored credentials asynchronously without exposing secrets."""
+        return self._check_state(await self.aload_state())
+
+    def _check_state(self, state: RegistrationState | None) -> bool:
         if state is None or not state.client_id:
             return False
         if self.config.client_type == "confidential" and state.client_secret is None:
@@ -127,7 +148,7 @@ class _CredentialsLogic:
                 return current
             return RegistrationState(app_id=app_id, instance_private_jwk=priv)
 
-        return self.store.update(_init)
+        return cast(RegistrationState, self.store.update(_init))
 
     def build_exchange_body(
         self,
@@ -148,11 +169,9 @@ class _CredentialsLogic:
         )
         return {"assertion": assertion}
 
-    def commit_exchanged(
-        self,
-        request_id: str,
-        exchanged: ExchangedCredentials,
-    ) -> RegistrationState:
+    def _commit_exchanged_updater(
+        self, request_id: str, exchanged: ExchangedCredentials
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
         def _save(current: RegistrationState | None) -> RegistrationState:
             if current is None:
                 raise CredentialsError("Cannot commit credentials without registration state")
@@ -167,13 +186,39 @@ class _CredentialsLogic:
             current.status = "approved"
             return current
 
-        updated = self.store.update(_save)
+        return _save
+
+    def commit_exchanged(
+        self,
+        request_id: str,
+        exchanged: ExchangedCredentials,
+    ) -> RegistrationState:
+        updated = cast(
+            RegistrationState,
+            self.store.update(self._commit_exchanged_updater(request_id, exchanged)),
+        )
         if self._on_state_updated is not None:
             self._on_state_updated(updated)
         return updated
 
-    def prepare_key_rotation(self) -> tuple[RegistrationState, dict[str, Any]]:
-        """Persist pending_instance_private_jwk BEFORE sending recovery/rotation request."""
+    async def acommit_exchanged(
+        self,
+        request_id: str,
+        exchanged: ExchangedCredentials,
+    ) -> RegistrationState:
+        updated = cast(
+            RegistrationState,
+            await _maybe_await(
+                self.store.update(self._commit_exchanged_updater(request_id, exchanged))
+            ),
+        )
+        if self._on_state_updated is not None:
+            self._on_state_updated(updated)
+        return updated
+
+    def _prepare_key_rotation_updater(
+        self,
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
         new_priv, _new_pub = generate_instance_keypair()
 
         def _stage(current: RegistrationState | None) -> RegistrationState:
@@ -183,7 +228,20 @@ class _CredentialsLogic:
                 current.pending_instance_private_jwk = new_priv
             return current
 
-        staged = self.store.update(_stage)
+        return _stage
+
+    def prepare_key_rotation(self) -> tuple[RegistrationState, dict[str, Any]]:
+        """Persist pending_instance_private_jwk BEFORE sending recovery/rotation request."""
+        staged = cast(RegistrationState, self.store.update(self._prepare_key_rotation_updater()))
+        staged_pub = public_jwk_from_private(staged.pending_instance_private_jwk)
+        return staged, staged_pub
+
+    async def aprepare_key_rotation(self) -> tuple[RegistrationState, dict[str, Any]]:
+        """Async variant of prepare_key_rotation."""
+        staged = cast(
+            RegistrationState,
+            await _maybe_await(self.store.update(self._prepare_key_rotation_updater())),
+        )
         staged_pub = public_jwk_from_private(staged.pending_instance_private_jwk)
         return staged, staged_pub
 
@@ -223,7 +281,9 @@ class _CredentialsLogic:
             )
         return body
 
-    def finalize_key_rotation(self) -> RegistrationState:
+    def _finalize_key_rotation_updater(
+        self,
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
         def _promote(current: RegistrationState | None) -> RegistrationState:
             if current is None:
                 raise CredentialsError("Missing registration state")
@@ -233,7 +293,16 @@ class _CredentialsLogic:
                 current.pending_instance_private_jwk = {}
             return current
 
-        return self.store.update(_promote)
+        return _promote
+
+    def finalize_key_rotation(self) -> RegistrationState:
+        return cast(RegistrationState, self.store.update(self._finalize_key_rotation_updater()))
+
+    async def afinalize_key_rotation(self) -> RegistrationState:
+        return cast(
+            RegistrationState,
+            await _maybe_await(self.store.update(self._finalize_key_rotation_updater())),
+        )
 
 
 class CredentialsManager:
@@ -363,7 +432,7 @@ class AsyncCredentialsManager:
     def __init__(
         self,
         config: AuthConfig,
-        store: CredentialsStore,
+        store: CredentialsStore | AsyncCredentialsStore,
         transport: AsyncTransport,
         *,
         on_state_updated: Callable[[RegistrationState], None] | None = None,
@@ -377,8 +446,14 @@ class AsyncCredentialsManager:
     def load(self) -> RegistrationState | None:
         return self._logic.load_state()
 
+    async def aload(self) -> RegistrationState | None:
+        return await self._logic.aload_state()
+
     def verify(self) -> bool:
         return self._logic.verify_credentials()
+
+    async def averify(self) -> bool:
+        return await self._logic.averify_credentials()
 
     async def exchange_credentials(
         self,
@@ -387,7 +462,7 @@ class AsyncCredentialsManager:
         oauth_client_id: str | None = None,
         challenge_id: str | None = None,
     ) -> ExchangedCredentials:
-        state = self._logic.load_state()
+        state = await self._logic.aload_state()
         if state is None or not state.instance_private_jwk:
             raise CredentialsError("Instance key not found for credential exchange")
         body = self._logic.build_exchange_body(
@@ -409,7 +484,7 @@ class AsyncCredentialsManager:
         )
         data = _parse_json(response, context="Credential exchange")
         exchanged = _extract_exchanged(data)
-        self._logic.commit_exchanged(request_id, exchanged)
+        await self._logic.acommit_exchanged(request_id, exchanged)
         return exchanged
 
     async def recover_credentials(
@@ -419,13 +494,13 @@ class AsyncCredentialsManager:
         *,
         rotate_key: bool = False,
     ) -> ExchangedCredentials:
-        state = self._logic.load_state()
+        state = await self._logic.aload_state()
         if state is None or not state.instance_private_jwk:
             raise CredentialsError("Instance key not found for credential recovery")
 
         new_pub: dict[str, Any] | None = None
         if rotate_key or state.pending_instance_private_jwk:
-            state, new_pub = self._logic.prepare_key_rotation()
+            state, new_pub = await self._logic.aprepare_key_rotation()
 
         body = self._logic.build_recovery_body(
             state,
@@ -450,7 +525,7 @@ class AsyncCredentialsManager:
             raise
         except CredentialsError as exc:
             if exc.status_code == 401 and state.pending_instance_private_jwk:
-                promoted = self._logic.finalize_key_rotation()
+                promoted = await self._logic.afinalize_key_rotation()
                 retry_body = self._logic.build_recovery_body(
                     promoted, request_id, challenge_id, new_public_jwk=None
                 )
@@ -466,6 +541,6 @@ class AsyncCredentialsManager:
             raise
 
         if new_pub is not None:
-            self._logic.finalize_key_rotation()
+            await self._logic.afinalize_key_rotation()
 
         return await self.exchange_credentials(request_id, challenge_id=challenge_id)

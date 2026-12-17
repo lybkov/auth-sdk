@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+import inspect
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -24,12 +25,24 @@ from ...models.session import CookieSpec, LocalSession
 from ...models.user import AccessDecision, UserContext
 from ...permissions.guard import MAX_STREAM_RECHECK_SECONDS, WS_CLOSE_UNAUTHORIZED
 from .._bff import (
+    async_safe_registration_status,
     error_payload,
     error_to_http_status,
-    safe_registration_status,
     user_profile_dict,
+    validate_prompt,
     validate_return_url,
 )
+
+OnLoginHook = Callable[[UserContext, LocalSession], Awaitable[None] | None]
+OnLogoutHook = Callable[[LocalSession | None], Awaitable[None] | None]
+
+
+async def _invoke_hook(hook: Callable[..., Any] | None, *args: Any) -> None:
+    if hook is None:
+        return
+    res = hook(*args)
+    if inspect.isawaitable(res):
+        await res
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -69,8 +82,12 @@ class FastAPIAuth:
         data_deletion_store: Any = None,
         lock: Any = None,
         transport: Any = None,
+        on_login: OnLoginHook | None = None,
+        on_logout: OnLogoutHook | None = None,
     ) -> None:
         require_optional("fastapi", "fastapi")
+        self._on_login = on_login
+        self._on_logout = on_logout
         self.core = AsyncAuthClient(
             config,
             credentials_store=credentials_store,
@@ -107,7 +124,13 @@ class FastAPIAuth:
         include_routes: bool = True,
         disabled_routes: tuple[str, ...] = (),
         cors_origins: tuple[str, ...] = (),
+        on_login: OnLoginHook | None = None,
+        on_logout: OnLogoutHook | None = None,
     ) -> None:
+        if on_login is not None:
+            self._on_login = on_login
+        if on_logout is not None:
+            self._on_logout = on_logout
 
         existing_lifespan = getattr(app.router, "lifespan_context", None)
 
@@ -172,9 +195,16 @@ class FastAPIAuth:
             if "login" not in disabled:
 
                 @router.get("/login")
-                async def login(return_to: str | None = None) -> Any:
-                    _ = validate_return_url(return_to, self.config)
-                    url, _pending = await self.core.oauth.create_authorization_url()
+                async def login(
+                    return_to: str | None = None,
+                    prompt: str | None = None,
+                ) -> Any:
+                    safe_return_to = validate_return_url(return_to, self.config)
+                    safe_prompt = validate_prompt(prompt)
+                    url, _pending = await self.core.oauth.create_authorization_url(
+                        prompt=safe_prompt,
+                        return_to=safe_return_to,
+                    )
                     return RedirectResponse(url=url, status_code=302)
 
             if "callback" not in disabled:
@@ -188,7 +218,8 @@ class FastAPIAuth:
                 ) -> Any:
                     result = await self.core.oauth.exchange_code(code, state=state, iss=iss)
                     session = await self.core.sessions.create_session(result.tokens, result.user)
-                    target = validate_return_url(return_to, self.config)
+                    await _invoke_hook(self._on_login, result.user, session)
+                    target = validate_return_url(return_to or result.return_to, self.config)
                     resp = RedirectResponse(url=target, status_code=302)
                     sess_cookie, csrf_cookie = self.core.sessions.cookies(session)
                     _set_cookie(resp, sess_cookie)
@@ -200,6 +231,7 @@ class FastAPIAuth:
                 @router.post("/logout")
                 async def logout(request: Request) -> Any:
                     sid = request.cookies.get(self.config.cookie_name)
+                    session: LocalSession | None = None
                     if sid:
                         session = await self.core.sessions.get_session(sid)
                         csrf = request.headers.get(self.config.csrf_header_name)
@@ -208,6 +240,7 @@ class FastAPIAuth:
                                 sid, csrf_token=csrf, verify_csrf=True
                             )
                         await self.core.sessions.logout_local(sid)
+                    await _invoke_hook(self._on_logout, session)
                     resp = JSONResponse({"logged_out": True})
                     _clear_cookie(resp, self.config.cookie_name, self.config)
                     _clear_cookie(resp, self.config.csrf_cookie_name, self.config)
@@ -218,12 +251,15 @@ class FastAPIAuth:
                 @router.post("/logout/global")
                 async def logout_global(request: Request) -> Any:
                     sid = request.cookies.get(self.config.cookie_name)
+                    session: LocalSession | None = None
                     if sid:
+                        session = await self.core.sessions.get_session(sid)
                         csrf = request.headers.get(self.config.csrf_header_name)
                         await self.core.sessions.authenticate(
                             sid, csrf_token=csrf, verify_csrf=True
                         )
                     logout_url = await self.core.sessions.logout_global(sid or "")
+                    await _invoke_hook(self._on_logout, session)
                     resp = JSONResponse({"logout_url": logout_url})
                     _clear_cookie(resp, self.config.cookie_name, self.config)
                     _clear_cookie(resp, self.config.csrf_cookie_name, self.config)
@@ -322,7 +358,7 @@ class FastAPIAuth:
 
                 @router.get("/registration/status")
                 async def registration_status() -> Any:
-                    return safe_registration_status(self.core)
+                    return await async_safe_registration_status(self.core)
 
             app.include_router(router)
 

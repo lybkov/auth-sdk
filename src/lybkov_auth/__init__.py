@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._version import __version__
 from .adapters._bff import user_menu_dict, user_profile_dict
 from .async_client import AsyncAuthClient
 from .client import AuthClient
@@ -103,18 +104,25 @@ from .registration import (
 )
 from .sessions import AsyncSessionManager, SessionManager
 from .storage import (
+    AsyncBackChannelOperationStore,
+    AsyncCredentialsStore,
+    AsyncDataDeletionStore,
+    AsyncDistributedLock,
     AsyncInMemoryBackChannelStore,
     AsyncInMemoryDataDeletionStore,
     AsyncInMemoryLock,
     AsyncInMemoryPendingAuthorizationStore,
     AsyncInMemoryReplayGuard,
     AsyncInMemorySessionStore,
+    AsyncPendingAuthorizationStore,
     AsyncRedisBackChannelStore,
     AsyncRedisDataDeletionStore,
     AsyncRedisDistributedLock,
     AsyncRedisPendingAuthorizationStore,
     AsyncRedisReplayGuard,
     AsyncRedisSessionStore,
+    AsyncSQLAlchemyCredentialsStore,
+    AsyncSQLAlchemyStorage,
     FileCredentialsStore,
     FileSessionStore,
     InMemoryBackChannelStore,
@@ -131,11 +139,10 @@ from .storage import (
     RedisPendingAuthorizationStore,
     RedisReplayGuard,
     RedisSessionStore,
+    SQLAlchemyStorage,
     migrate_credentials_file,
     migrate_redis_sessions,
 )
-
-__version__ = "0.3.3"
 
 __all__ = [
     "PRODUCTION_ISSUER",
@@ -146,10 +153,14 @@ __all__ = [
     "AsyncAccessValidator",
     "AsyncAuthClient",
     "AsyncBackChannelLogoutService",
+    "AsyncBackChannelOperationStore",
     "AsyncCredentialsManager",
+    "AsyncCredentialsStore",
     "AsyncDataDeletionService",
+    "AsyncDataDeletionStore",
     "AsyncDiagnosticsService",
     "AsyncDiscoveryService",
+    "AsyncDistributedLock",
     "AsyncInMemoryBackChannelStore",
     "AsyncInMemoryDataDeletionStore",
     "AsyncInMemoryLock",
@@ -157,6 +168,7 @@ __all__ = [
     "AsyncInMemoryReplayGuard",
     "AsyncInMemorySessionStore",
     "AsyncOAuthClient",
+    "AsyncPendingAuthorizationStore",
     "AsyncProfileService",
     "AsyncRedisBackChannelStore",
     "AsyncRedisDataDeletionStore",
@@ -165,6 +177,8 @@ __all__ = [
     "AsyncRedisReplayGuard",
     "AsyncRedisSessionStore",
     "AsyncRegistrationManager",
+    "AsyncSQLAlchemyCredentialsStore",
+    "AsyncSQLAlchemyStorage",
     "AsyncSessionManager",
     "AsyncWebSocketSSEGuard",
     "AuthClient",
@@ -238,6 +252,7 @@ __all__ = [
     "RegistrationState",
     "ReplayDetectedError",
     "ResponseValidationError",
+    "SQLAlchemyStorage",
     "SdkInfo",
     "SecretValue",
     "SessionExpiredError",

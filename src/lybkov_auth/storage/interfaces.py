@@ -54,6 +54,23 @@ class CredentialsStore(Protocol):
 RegistrationStore = CredentialsStore
 
 
+class AsyncCredentialsStore(Protocol):
+    """Asynchronous persistent store for application registration state and OAuth credentials."""
+
+    async def load(self) -> RegistrationState | None: ...
+
+    async def save(
+        self, state: RegistrationState, *, expected_version: int | None = None
+    ) -> None: ...
+
+    async def update(
+        self, updater: Callable[[RegistrationState | None], RegistrationState]
+    ) -> RegistrationState: ...
+
+
+AsyncRegistrationStore = AsyncCredentialsStore
+
+
 class PendingAuthorizationStore(Protocol):
     def put(self, request: AuthorizationRequest) -> None: ...
 

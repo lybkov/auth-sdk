@@ -16,6 +16,7 @@ from .._bff import (
     error_to_http_status,
     safe_registration_status,
     user_profile_dict,
+    validate_prompt,
     validate_return_url,
 )
 from .client import get_django_auth
@@ -50,8 +51,12 @@ def _clear_cookies(response: HttpResponse, auth: Any) -> None:
 @require_GET
 def login_view(request: Any) -> HttpResponse:
     auth = get_django_auth()
-    _ = validate_return_url(request.GET.get("return_to"), auth.config)
-    url, _pending = auth.oauth.create_authorization_url()
+    safe_return_to = validate_return_url(request.GET.get("return_to"), auth.config)
+    safe_prompt = validate_prompt(request.GET.get("prompt"))
+    url, _pending = auth.oauth.create_authorization_url(
+        prompt=safe_prompt,
+        return_to=safe_return_to,
+    )
     return HttpResponseRedirect(url)
 
 
@@ -66,7 +71,7 @@ def callback_view(request: Any) -> HttpResponse:
         session = auth.sessions.create_session(result.tokens, result.user)
     except AuthError as exc:
         return JsonResponse(error_payload(exc), status=error_to_http_status(exc))
-    target = validate_return_url(request.GET.get("return_to"), auth.config)
+    target = validate_return_url(request.GET.get("return_to") or result.return_to, auth.config)
     resp = HttpResponseRedirect(target)
     sess_cookie, csrf_cookie = auth.sessions.cookies(session)
     _apply_cookie(resp, sess_cookie)

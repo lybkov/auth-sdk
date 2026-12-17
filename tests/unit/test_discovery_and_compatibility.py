@@ -34,7 +34,7 @@ def test_discovery_and_compatibility_t05_t06(keyring: KeyRing) -> None:
         report = auth.initialize()
         assert report.status == "full"
         assert report.auth_api_version == "v1"
-        assert report.integration_contract_version == "1.3"
+        assert report.integration_contract_version == "1.4"
         assert report.diagnostics_supported is True
 
 
@@ -43,7 +43,7 @@ def test_compatibility_variants_t06() -> None:
     assert full.status == "full"
 
     partial = check_contract_compatibility(
-        discovery_payload(auth_integration_contract_version="1.1"), TEST_ISSUER
+        discovery_payload(auth_integration_contract_version="1.3"), TEST_ISSUER
     )
     assert partial.status == "partial"
 

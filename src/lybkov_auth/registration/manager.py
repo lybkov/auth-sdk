@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 import httpx
@@ -33,7 +34,12 @@ from ..models.registration import (
     PreparedConnectionIntent,
     RegistrationState,
 )
-from ..storage.interfaces import AsyncDistributedLock, CredentialsStore, DistributedLock
+from ..storage.interfaces import (
+    AsyncCredentialsStore,
+    AsyncDistributedLock,
+    CredentialsStore,
+    DistributedLock,
+)
 from ..transport import AsyncTransport, SyncTransport, extract_correlation_id
 from .manifest import build_manifest_from_config
 
@@ -104,15 +110,23 @@ def _parse_connection_request(data: Mapping[str, Any]) -> ConnectionRequest:
     )
 
 
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
 class _RegistrationLogic:
-    def __init__(self, config: AuthConfig, store: CredentialsStore) -> None:
+    def __init__(self, config: AuthConfig, store: CredentialsStore | AsyncCredentialsStore) -> None:
         self.config = config
-        self.store = store
+        self.store: Any = store
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
 
-    def ensure_state_with_key(self, app_id: str) -> RegistrationState:
+    def _ensure_state_updater(
+        self, app_id: str
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
         def _init(current: RegistrationState | None) -> RegistrationState:
             if current is not None and current.instance_private_jwk:
                 return current
@@ -122,7 +136,16 @@ class _RegistrationLogic:
                 return current
             return RegistrationState(app_id=app_id, instance_private_jwk=priv)
 
-        return self.store.update(_init)
+        return _init
+
+    def ensure_state_with_key(self, app_id: str) -> RegistrationState:
+        return cast(RegistrationState, self.store.update(self._ensure_state_updater(app_id)))
+
+    async def aensure_state_with_key(self, app_id: str) -> RegistrationState:
+        return cast(
+            RegistrationState,
+            await _maybe_await(self.store.update(self._ensure_state_updater(app_id))),
+        )
 
     def is_registered(self, state: RegistrationState | None) -> bool:
         if state is None or not state.client_id:
@@ -131,7 +154,9 @@ class _RegistrationLogic:
             return False
         return True
 
-    def record_status(self, req: ConnectionRequest) -> RegistrationState:
+    def _record_status_updater(
+        self, req: ConnectionRequest
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
         def _save(current: RegistrationState | None) -> RegistrationState:
             st = current or RegistrationState(app_id=req.app_id)
             st.request_id = req.request_id
@@ -146,7 +171,16 @@ class _RegistrationLogic:
                 st.approved_permissions = req.approved_permissions
             return st
 
-        return self.store.update(_save)
+        return _save
+
+    def record_status(self, req: ConnectionRequest) -> RegistrationState:
+        return cast(RegistrationState, self.store.update(self._record_status_updater(req)))
+
+    async def arecord_status(self, req: ConnectionRequest) -> RegistrationState:
+        return cast(
+            RegistrationState,
+            await _maybe_await(self.store.update(self._record_status_updater(req))),
+        )
 
 
 class RegistrationManager:
@@ -288,7 +322,7 @@ class RegistrationManager:
             req = self.poll_status(request_id)
             if req.status in {"approved", "partially_approved"}:
                 if auto_exchange:
-                    state = self._logic.store.load()
+                    state = cast(RegistrationState | None, self._logic.store.load())
                     if not self._logic.is_registered(state):
                         self._credentials.exchange_credentials(
                             request_id,
@@ -325,7 +359,7 @@ class RegistrationManager:
         if self._lock is not None and not self._lock.acquire(lock_key, owner, 15.0):
             raise RegistrationPendingError("Concurrent registration in progress")
         try:
-            state = self._logic.store.load()
+            state = cast(RegistrationState | None, self._logic.store.load())
             if self._logic.is_registered(state):
                 assert state is not None
                 return ConnectionRequest(
@@ -372,7 +406,7 @@ class AsyncRegistrationManager:
     def __init__(
         self,
         config: AuthConfig,
-        store: CredentialsStore,
+        store: CredentialsStore | AsyncCredentialsStore,
         transport: AsyncTransport,
         credentials: AsyncCredentialsManager,
         *,
@@ -393,7 +427,7 @@ class AsyncRegistrationManager:
         *,
         purpose: Literal["registration", "recovery"] = "registration",
     ) -> ChallengeInfo:
-        state = self._logic.ensure_state_with_key(app_id)
+        state = await self._logic.aensure_state_with_key(app_id)
         url = (
             f"{self._logic.config.issuer}/api/v1/applications/register-requests/intents/challenges"
         )
@@ -412,7 +446,7 @@ class AsyncRegistrationManager:
             st.challenge_id = info.challenge_id
             return st
 
-        self._logic.store.update(_save_challenge)
+        await _maybe_await(self._logic.store.update(_save_challenge))
         return info
 
     async def verify_intent_challenge(self, challenge_id: str) -> ChallengeInfo:
@@ -433,7 +467,7 @@ class AsyncRegistrationManager:
         state: str | None = None,
     ) -> PreparedConnectionIntent:
         mf = manifest or build_manifest_from_config(self._logic.config)
-        reg_state = self._logic.ensure_state_with_key(mf.app_id)
+        reg_state = await self._logic.aensure_state_with_key(mf.app_id)
         effective_return_to = return_to or mf.redirect_uris[0]
         effective_challenge = challenge_id or reg_state.challenge_id
         pop = sign_intent_pop_assertion(
@@ -469,7 +503,7 @@ class AsyncRegistrationManager:
         )
 
     async def poll_status(self, request_id: str) -> ConnectionRequest:
-        state = self._logic.store.load()
+        state = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
         if state is None or not state.instance_private_jwk:
             raise RegistrationError("Instance key not found for status check")
         assertion = sign_pop_assertion(
@@ -489,7 +523,7 @@ class AsyncRegistrationManager:
             idempotent=True,
         )
         req = _parse_connection_request(_parse_json(resp, context="Registration status"))
-        self._logic.record_status(req)
+        await self._logic.arecord_status(req)
         return req
 
     async def wait_for_approval(
@@ -505,7 +539,9 @@ class AsyncRegistrationManager:
             req = await self.poll_status(request_id)
             if req.status in {"approved", "partially_approved"}:
                 if auto_exchange:
-                    state = self._logic.store.load()
+                    state = cast(
+                        RegistrationState | None, await _maybe_await(self._logic.store.load())
+                    )
                     if not self._logic.is_registered(state):
                         await self._credentials.exchange_credentials(
                             request_id,
@@ -538,7 +574,7 @@ class AsyncRegistrationManager:
         if self._lock is not None and not await self._lock.acquire(lock_key, owner, 15.0):
             raise RegistrationPendingError("Concurrent registration in progress")
         try:
-            state = self._logic.store.load()
+            state = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
             if self._logic.is_registered(state):
                 assert state is not None
                 return ConnectionRequest(
@@ -569,7 +605,7 @@ class AsyncRegistrationManager:
                     code="registration_pending",
                 )
             mf = manifest or build_manifest_from_config(self._logic.config)
-            self._logic.ensure_state_with_key(mf.app_id)
+            await self._logic.aensure_state_with_key(mf.app_id)
             raise RegistrationPendingError(
                 "Application is not registered yet; initiate connect intent or app request",
                 code="registration_required",

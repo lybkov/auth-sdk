@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 (2026-12-17)
+
+- **Integration Contract 1.4 & Version Sync:** Updated `SUPPORTED_INTEGRATION_CONTRACT_MINOR = 4`, aligned `DiagnosticsService` (`SDK_VERSION = __version__`, `integration_contract_version = "1.4"`) and `AuthConfig.user_agent` via single-source `_version.py`.
+- **BFF `return_to` & `prompt` Support:** Persisted validated `return_to` inside `AuthorizationRequest` across OAuth redirects in `FastAPIAuth` and Django BFF views; added validated OIDC `prompt` (`none`, `login`, `consent`, `select_account`) forwarding and hardened `validate_return_url` against open-redirect vectors.
+- **`asyncpg` / SQLAlchemy Async Full Storage:** Extended `AsyncSQLAlchemyStorage` to implement `AsyncSessionStore`, `AsyncPendingAuthorizationStore`, `AsyncBackChannelOperationStore`, `AsyncDataDeletionStore`, `AsyncDistributedLock`, and `AsyncSQLAlchemyCredentialsStore` (`AsyncCredentialsStore`) with SAVEPOINT-safe `IntegrityError` handling and no `psycopg` dependency.
+- **Foundation Readiness:** Added `on_login` / `on_logout` lifecycle hooks on `FastAPIAuth` and normalized `access_mode="owner-only"` to `"owner_only"`.
+
 ## 0.3.3 (2026-12-16)
 
 - **Migration decode adapter:** optional `decode_session(key, session_id, doc)` on `migrate_redis_sessions()` for app-specific legacy envelopes after built-in decoders; removed duplicate `undecryptable_sessions` field declaration.
