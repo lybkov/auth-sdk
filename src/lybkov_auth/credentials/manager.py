@@ -184,6 +184,10 @@ class _CredentialsLogic:
             elif current.oauth_client_id:
                 current.credentials_oauth_client_id = current.oauth_client_id
             current.status = "approved"
+            current.authorize_url = None
+            current.last_error_code = None
+            if current.recovery_status:
+                current.recovery_status = "recovered"
             return current
 
         return _save

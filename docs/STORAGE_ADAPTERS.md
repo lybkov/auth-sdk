@@ -14,7 +14,7 @@
 | Data Deletion Receipts & Replay | `InMemoryDataDeletionStore` / `Async*` | `SQLiteStorage` / `Async*` | `RedisDataDeletionStore` / `Async*`, `PostgreSQLStorage` / `Async*`, `SQLAlchemyStorage` / `Async*`, `DjangoORMStorage` |
 
 - `InMemory*` предназначены исключительно для тестов и однопроцессной разработки (`supports_durable_refresh_recovery = False`).
-- Все durable-хранилища поддерживают шифрование чувствительных данных (`StorageCipher`, `AES-256-GCM`) и атомарный Refresh Recovery 1.0 (`supports_durable_refresh_recovery = True`).
+- Все durable-хранилища поддерживают шифрование чувствительных данных (`StorageCipher`, `AES-256-GCM`), атомарный Refresh Recovery 1.0 (`supports_durable_refresh_recovery = True`) и сохранение расширенного `RegistrationState` (включая `operation_id`, `intent_id`, `request_hash`, `expires_at`, `authorize_url` и метаданные диагностики восстановления) через `to_storage_dict()` / `from_storage_dict()`.
 
 ## Пользовательский адаптер (`SessionStore` / `AsyncSessionStore`)
 

@@ -20,6 +20,7 @@ class SdkInfo:
 class DiagnosticCapabilities:
     credential_recovery: bool = False
     credential_rotation: bool = False
+    registration_recovery: bool = False
     data_deletion: bool = False
     diagnostics_endpoint: bool = False
 
@@ -27,6 +28,7 @@ class DiagnosticCapabilities:
         return {
             "credential_recovery": self.credential_recovery,
             "credential_rotation": self.credential_rotation,
+            "registration_recovery": self.registration_recovery,
             "data_deletion": self.data_deletion,
             "diagnostics_endpoint": self.diagnostics_endpoint,
         }
@@ -43,8 +45,10 @@ class DiagnosticReport:
     auth_api_version: str | None = None
     integration_contract_version: str | None = None
     registration_contract_version: str | None = None
+    registration_recovery_contract_version: str | None = None
     data_deletion_contract_version: str | None = None
     capabilities: DiagnosticCapabilities = field(default_factory=DiagnosticCapabilities)
+    registration_diagnostics: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -64,8 +68,14 @@ class DiagnosticReport:
             payload["integration_contract_version"] = self.integration_contract_version
         if self.registration_contract_version is not None:
             payload["registration_contract_version"] = self.registration_contract_version
+        if self.registration_recovery_contract_version is not None:
+            payload["registration_recovery_contract_version"] = (
+                self.registration_recovery_contract_version
+            )
         if self.data_deletion_contract_version is not None:
             payload["data_deletion_contract_version"] = self.data_deletion_contract_version
+        if self.registration_diagnostics is not None:
+            payload["registration_diagnostics"] = dict(self.registration_diagnostics)
         return payload
 
 

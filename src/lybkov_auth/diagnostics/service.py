@@ -87,11 +87,13 @@ class _DiagnosticsState:
         config: AuthConfig,
         *,
         data_deletion_enabled_fn: Callable[[], bool] | None = None,
+        registration_status_fn: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self.config = config
         self._sequence = 0
         self._last_sent_at = 0.0
         self._data_deletion_enabled_fn = data_deletion_enabled_fn
+        self._registration_status_fn = registration_status_fn
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
@@ -119,9 +121,18 @@ class _DiagnosticsState:
             if self._data_deletion_enabled_fn is not None
             else bool(self.config.data_deletion_handler_uri)
         )
+        reg_diag = (
+            self._registration_status_fn() if self._registration_status_fn is not None else None
+        )
+        reg_rec_cap = (
+            bool(reg_diag.get("contract_available"))
+            if reg_diag is not None and reg_diag.get("contract_available") is not None
+            else True
+        )
         caps = capabilities or DiagnosticCapabilities(
             credential_recovery=True,
             credential_rotation=True,
+            registration_recovery=reg_rec_cap,
             data_deletion=del_enabled,
             diagnostics_endpoint=self.config.diagnostics_enabled,
         )
@@ -134,23 +145,29 @@ class _DiagnosticsState:
             application_version=self.config.application_version,
             sdk=SdkInfo(name=SDK_NAME, version=SDK_VERSION),
             auth_api_version="v1",
-            integration_contract_version="1.4",
+            integration_contract_version="1.5",
             registration_contract_version="1.0",
+            registration_recovery_contract_version="1.0",
             data_deletion_contract_version="1.0" if del_enabled else None,
             capabilities=caps,
+            registration_diagnostics=reg_diag,
         )
 
     def well_known_payload(self) -> dict[str, Any]:
         """Safe, secret-free summary for /.well-known/auth-diagnostics."""
         report = self.build_report(sequence=max(1, self._sequence))
-        return {
+        payload: dict[str, Any] = {
             "contract_version": report.contract_version,
             "application_version": report.application_version,
             "sdk": report.sdk.to_dict() if report.sdk else None,
             "auth_api_version": report.auth_api_version,
             "integration_contract_version": report.integration_contract_version,
+            "registration_recovery_contract_version": report.registration_recovery_contract_version,
             "capabilities": report.capabilities.to_dict(),
         }
+        if report.registration_diagnostics is not None:
+            payload["registration_diagnostics"] = report.registration_diagnostics
+        return payload
 
 
 class DiagnosticsService:
@@ -162,8 +179,13 @@ class DiagnosticsService:
         transport: SyncTransport,
         *,
         data_deletion_enabled_fn: Callable[[], bool] | None = None,
+        registration_status_fn: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
-        self._state = _DiagnosticsState(config, data_deletion_enabled_fn=data_deletion_enabled_fn)
+        self._state = _DiagnosticsState(
+            config,
+            data_deletion_enabled_fn=data_deletion_enabled_fn,
+            registration_status_fn=registration_status_fn,
+        )
         self._transport = transport
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -245,8 +267,13 @@ class AsyncDiagnosticsService:
         transport: AsyncTransport,
         *,
         data_deletion_enabled_fn: Callable[[], bool] | None = None,
+        registration_status_fn: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
-        self._state = _DiagnosticsState(config, data_deletion_enabled_fn=data_deletion_enabled_fn)
+        self._state = _DiagnosticsState(
+            config,
+            data_deletion_enabled_fn=data_deletion_enabled_fn,
+            registration_status_fn=registration_status_fn,
+        )
         self._transport = transport
         self._task: asyncio.Task[None] | None = None
 

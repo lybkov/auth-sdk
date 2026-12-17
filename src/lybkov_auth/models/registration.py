@@ -13,6 +13,7 @@ from joserfc import jwk
 
 from ..config import SecretValue
 from ..exceptions import ConfigurationError
+from .common import parse_datetime
 
 _APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _PERM_CODE_RE = re.compile(r"^[a-z][a-z0-9_.:-]{1,127}$")
@@ -138,6 +139,17 @@ class RegistrationState:
     credentials_oauth_client_id: str | None = None
     approved_scopes: tuple[str, ...] = ()
     approved_permissions: tuple[str, ...] = ()
+    operation_id: str | None = None
+    intent_id: str | None = None
+    authorize_url: str | None = None
+    request_hash: str | None = None
+    expires_at: datetime | None = None
+    verification_method: str | None = None
+    return_to: str | None = None
+    state_hash: str | None = None
+    last_attempt_at: datetime | None = None
+    last_error_code: str | None = None
+    recovery_status: str | None = None
 
     def public_jwk(self) -> dict[str, Any]:
         if not self.instance_private_jwk:
@@ -166,6 +178,19 @@ class RegistrationState:
             ),
             "approved_scopes": list(self.approved_scopes),
             "approved_permissions": list(self.approved_permissions),
+            "operation_id": self.operation_id,
+            "intent_id": self.intent_id,
+            "authorize_url": self.authorize_url,
+            "request_hash": self.request_hash,
+            "expires_at": self.expires_at.isoformat() if self.expires_at is not None else None,
+            "verification_method": self.verification_method,
+            "return_to": self.return_to,
+            "state_hash": self.state_hash,
+            "last_attempt_at": (
+                self.last_attempt_at.isoformat() if self.last_attempt_at is not None else None
+            ),
+            "last_error_code": self.last_error_code,
+            "recovery_status": self.recovery_status,
         }
 
     @classmethod
@@ -216,6 +241,19 @@ class RegistrationState:
             client_secret=secret,
             approved_scopes=tuple(str(s) for s in (data.get("approved_scopes") or ())),
             approved_permissions=tuple(str(p) for p in (data.get("approved_permissions") or ())),
+            operation_id=str(data["operation_id"]) if data.get("operation_id") else None,
+            intent_id=str(data["intent_id"]) if data.get("intent_id") else None,
+            authorize_url=str(data["authorize_url"]) if data.get("authorize_url") else None,
+            request_hash=str(data["request_hash"]) if data.get("request_hash") else None,
+            expires_at=parse_datetime(data.get("expires_at")),
+            verification_method=(
+                str(data["verification_method"]) if data.get("verification_method") else None
+            ),
+            return_to=str(data["return_to"]) if data.get("return_to") else None,
+            state_hash=str(data["state_hash"]) if data.get("state_hash") else None,
+            last_attempt_at=parse_datetime(data.get("last_attempt_at")),
+            last_error_code=str(data["last_error_code"]) if data.get("last_error_code") else None,
+            recovery_status=str(data["recovery_status"]) if data.get("recovery_status") else None,
         )
 
 
@@ -235,6 +273,22 @@ class PreparedConnectionIntent:
     intent_id: str
     authorize_url: str
     expires_at: datetime | None = None
+    operation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RegistrationStatus:
+    app_id: str
+    status: str
+    operation_id: str | None = None
+    intent_id: str | None = None
+    request_id: str | None = None
+    authorize_url: str | None = None
+    expires_at: datetime | None = None
+    request_hash: str | None = None
+    oauth_client_id: str | None = None
+    requires_owner_confirmation: bool = False
+    is_registered: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +300,17 @@ class ConnectionRequest:
     oauth_client_id: str | None = None
     approved_scopes: tuple[str, ...] = ()
     approved_permissions: tuple[str, ...] = ()
+    operation_id: str | None = None
+    intent_id: str | None = None
+    authorize_url: str | None = None
+    request_hash: str | None = None
+    expires_at: datetime | None = None
+    verification_method: str | None = None
+    return_to: str | None = None
+    state_hash: str | None = None
+    last_attempt_at: datetime | None = None
+    last_error_code: str | None = None
+    recovery_status: str | None = None
     rejection_reason: str | None = None
     exchange_expires_at: datetime | None = None
 
@@ -275,5 +340,7 @@ class CompatibilityReport:
     integration_contract_version: str | None = None
     diagnostics_supported: bool = False
     data_deletion_supported: bool = False
+    registration_recovery_supported: bool = False
+    registration_recovery_version: str | None = None
     warnings: tuple[str, ...] = ()
     reason: str | None = None

@@ -8,7 +8,8 @@
 ### Атрибуты клиента
 
 - `auth.discovery`: `get_discovery()`, `get_jwks()`, `verify_jwt(token)`, `check_compatibility()`
-- `auth.registration`: `create_intent_challenge()`, `verify_intent_challenge()`, `prepare_connect_intent()`, `poll_status()`, `wait_for_approval()`, `ensure_registered()`
+- `auth.registration`: `create_intent_challenge()`, `verify_intent_challenge()`, `prepare_connect_intent()`, `resume_registration()`, `get_registration_status()`, `poll_status()`, `wait_for_approval()`, `ensure_registered()`
+- `RegistrationStatus`, `compute_registration_request_hash()` (Registration Recovery 1.0)
 - `auth.credentials`: `load()`, `aload()`, `verify()`, `averify()`, `exchange_credentials()`, `recover_credentials()`
 - `auth.oauth`: `create_authorization_url()`, `exchange_code()`, `refresh_tokens()`, `revoke_token()`, `introspect_token()`, `build_logout_url()`
 - `auth.backchannel`: `process(logout_token, revoker)`

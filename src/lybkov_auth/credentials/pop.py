@@ -66,31 +66,67 @@ def sign_pop_assertion(
     return str(jwt.encode({"alg": POP_ALG}, claims, key, algorithms=[POP_ALG]))
 
 
+def compute_registration_request_hash(
+    *,
+    manifest: Mapping[str, Any],
+    verification_method: str,
+    challenge_id: str | None = None,
+    oauth_client_id: str | None = None,
+    return_to: str | None = None,
+    state: str | None = None,
+) -> str:
+    canonical = json.dumps(
+        {
+            "manifest": dict(manifest),
+            "verification_method": verification_method,
+            "challenge_id": challenge_id,
+            "oauth_client_id": oauth_client_id,
+            "return_to": return_to,
+            "state": state,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def sign_intent_pop_assertion(
     private_jwk: Mapping[str, Any],
     *,
     app_id: str,
     return_to: str | None = None,
     state: str | None = None,
+    state_hash: str | None = None,
+    operation_id: str | None = None,
+    request_hash: str | None = None,
     ttl_seconds: int = POP_TTL_SECONDS,
 ) -> str:
-    """Sign an Ed25519 PoP assertion for ``POST /register-requests/intents``."""
+    """Sign an Ed25519 PoP assertion for ``POST /register-requests/intents`` and recovery."""
     if not private_jwk:
         raise CredentialsError("Instance private key is not initialized")
     now = int(time.time())
     key = jwk.OKPKey.import_key(dict(private_jwk))
-    state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest() if state is not None else None
+    resolved_state_hash = (
+        state_hash
+        if state_hash is not None
+        else (hashlib.sha256(state.encode("utf-8")).hexdigest() if state is not None else None)
+    )
     claims: dict[str, Any] = {
         "iss": app_id,
         "aud": INTENT_POP_AUDIENCE,
         "app": app_id,
         "op": "intent",
         "return_to": return_to,
-        "state_hash": state_hash,
+        "state_hash": resolved_state_hash,
         "jti": str(uuid4()),
         "iat": now,
         "exp": now + min(ttl_seconds, POP_TTL_SECONDS),
     }
+    if operation_id is not None:
+        claims["operation_id"] = operation_id
+    if request_hash is not None:
+        claims["request_hash"] = request_hash
     return str(jwt.encode({"alg": POP_ALG}, claims, key, algorithms=[POP_ALG]))
 
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from datetime import datetime
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -15,24 +17,28 @@ import httpx
 from ..config import AuthConfig
 from ..credentials.manager import AsyncCredentialsManager, CredentialsManager
 from ..credentials.pop import (
+    compute_registration_request_hash,
     generate_instance_keypair,
     sign_intent_pop_assertion,
     sign_pop_assertion,
 )
 from ..exceptions import (
+    AuthError,
+    CredentialsError,
     RegistrationError,
     RegistrationPendingError,
     ResponseValidationError,
     error_from_status,
     extract_error_code,
 )
-from ..models.common import parse_datetime
+from ..models.common import parse_datetime, utcnow
 from ..models.registration import (
     AppManifest,
     ChallengeInfo,
     ConnectionRequest,
     PreparedConnectionIntent,
     RegistrationState,
+    RegistrationStatus,
 )
 from ..storage.interfaces import (
     AsyncCredentialsStore,
@@ -120,9 +126,13 @@ class _RegistrationLogic:
     def __init__(self, config: AuthConfig, store: CredentialsStore | AsyncCredentialsStore) -> None:
         self.config = config
         self.store: Any = store
+        self.contract_supported: bool | None = None
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
+
+    def set_contract_support(self, supported: bool | None) -> None:
+        self.contract_supported = supported
 
     def _ensure_state_updater(
         self, app_id: str
@@ -182,6 +192,226 @@ class _RegistrationLogic:
             await _maybe_await(self.store.update(self._record_status_updater(req))),
         )
 
+    def prepare_operation_updater(
+        self,
+        mf: AppManifest,
+        verification_method: str,
+        challenge_id: str | None,
+        return_to: str,
+        state: str | None,
+        *,
+        force_new: bool = False,
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
+        manifest_dict = mf.to_dict()
+        req_hash = compute_registration_request_hash(
+            manifest=manifest_dict,
+            verification_method=verification_method,
+            challenge_id=challenge_id,
+            oauth_client_id=None,
+            return_to=return_to,
+            state=state,
+        )
+        st_hash = hashlib.sha256(state.encode("utf-8")).hexdigest() if state is not None else None
+
+        def _prepare(current: RegistrationState | None) -> RegistrationState:
+            st = current or RegistrationState(app_id=mf.app_id)
+            if not st.instance_private_jwk:
+                priv, _ = generate_instance_keypair()
+                st.instance_private_jwk = priv
+            reuse = (
+                not force_new
+                and st.operation_id is not None
+                and st.request_hash == req_hash
+                and st.status not in {"rejected", "cancelled", "expired"}
+            )
+            if not reuse:
+                st.operation_id = uuid4().hex
+                st.request_hash = req_hash
+                st.intent_id = None
+                st.authorize_url = None
+                st.expires_at = None
+                st.request_id = None
+                st.status = "preparing"
+            st.verification_method = verification_method
+            st.return_to = return_to
+            st.state_hash = st_hash
+            st.last_attempt_at = utcnow()
+            st.last_error_code = None
+            return st
+
+        return _prepare
+
+    def build_intent_body(
+        self,
+        reg_state: RegistrationState,
+        mf: AppManifest,
+        verification_method: str,
+        challenge_id: str | None,
+        return_to: str,
+        state: str | None,
+    ) -> dict[str, Any]:
+        pop = sign_intent_pop_assertion(
+            reg_state.instance_private_jwk,
+            app_id=mf.app_id,
+            return_to=return_to,
+            state=state,
+            state_hash=reg_state.state_hash,
+            operation_id=reg_state.operation_id,
+            request_hash=reg_state.request_hash,
+        )
+        body: dict[str, Any] = {
+            "manifest": mf.to_dict(),
+            "verification_method": verification_method,
+            "instance_public_key": reg_state.public_jwk(),
+            "pop_assertion": pop,
+            "return_to": return_to,
+            "operation_id": reg_state.operation_id,
+        }
+        if challenge_id is not None:
+            body["challenge_id"] = challenge_id
+        if state is not None:
+            body["state"] = state
+        return body
+
+    def record_intent_updater(
+        self,
+        app_id: str,
+        intent_id: str,
+        authorize_url: str,
+        expires_at: datetime | None,
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
+        def _save(current: RegistrationState | None) -> RegistrationState:
+            st = current or RegistrationState(app_id=app_id)
+            st.intent_id = intent_id
+            st.authorize_url = authorize_url
+            st.expires_at = expires_at
+            st.status = "awaiting_confirmation"
+            st.last_error_code = None
+            return st
+
+        return _save
+
+    def record_error_updater(
+        self,
+        app_id: str,
+        code: str | None,
+        *,
+        recovery_status: str | None = None,
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
+        def _save(current: RegistrationState | None) -> RegistrationState:
+            st = current or RegistrationState(app_id=app_id)
+            st.last_attempt_at = utcnow()
+            st.last_error_code = code
+            if recovery_status is not None:
+                st.recovery_status = recovery_status
+            return st
+
+        return _save
+
+    def build_recovery_body(self, state: RegistrationState) -> dict[str, Any]:
+        assertion = sign_intent_pop_assertion(
+            state.instance_private_jwk,
+            app_id=state.app_id,
+            return_to=state.return_to,
+            state_hash=state.state_hash,
+            operation_id=state.operation_id,
+            request_hash=state.request_hash,
+        )
+        return {
+            "app_id": state.app_id,
+            "operation_id": state.operation_id,
+            "assertion": assertion,
+        }
+
+    def apply_recovery_updater(
+        self, app_id: str, data: Mapping[str, Any]
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
+        def _save(current: RegistrationState | None) -> RegistrationState:
+            st = current or RegistrationState(app_id=app_id)
+            if isinstance(data.get("intent_id"), str):
+                st.intent_id = data["intent_id"]
+            if isinstance(data.get("request_id"), str):
+                st.request_id = data["request_id"]
+            if isinstance(data.get("status"), str):
+                st.status = data["status"]
+            if isinstance(data.get("request_hash"), str):
+                st.request_hash = data["request_hash"]
+            parsed_exp = parse_datetime(data.get("expires_at"))
+            if parsed_exp is not None:
+                st.expires_at = parsed_exp
+            auth_url = data.get("authorize_url")
+            st.authorize_url = auth_url if isinstance(auth_url, str) and auth_url else None
+            st.recovery_status = "recovered"
+            st.last_error_code = None
+            st.last_attempt_at = utcnow()
+            return st
+
+        return _save
+
+    def status_from_state(
+        self, state: RegistrationState | None, *, fallback_app_id: str = ""
+    ) -> RegistrationStatus:
+        if state is None:
+            return RegistrationStatus(app_id=fallback_app_id, status="unregistered")
+        if self.is_registered(state):
+            return RegistrationStatus(
+                app_id=state.app_id,
+                status="registered",
+                operation_id=state.operation_id,
+                intent_id=state.intent_id,
+                request_id=state.request_id,
+                authorize_url=None,
+                expires_at=state.expires_at,
+                request_hash=state.request_hash,
+                oauth_client_id=state.oauth_client_id,
+                requires_owner_confirmation=False,
+                is_registered=True,
+            )
+        st_name = state.status or (
+            "awaiting_confirmation" if state.intent_id else "unregistered"
+        )
+        return RegistrationStatus(
+            app_id=state.app_id,
+            status=st_name,
+            operation_id=state.operation_id,
+            intent_id=state.intent_id,
+            request_id=state.request_id,
+            authorize_url=state.authorize_url if st_name == "awaiting_confirmation" else None,
+            expires_at=state.expires_at,
+            request_hash=state.request_hash,
+            oauth_client_id=state.oauth_client_id,
+            requires_owner_confirmation=(st_name == "awaiting_confirmation"),
+            is_registered=False,
+        )
+
+    def diagnostic_snapshot(self, state: RegistrationState | None) -> dict[str, Any]:
+        status = self.status_from_state(
+            state, fallback_app_id=self.config.application_slug or ""
+        )
+        return {
+            "stage": status.status,
+            "contract_available": self.contract_supported,
+            "requires_owner_confirmation": status.requires_owner_confirmation,
+            "recovery_status": state.recovery_status if state else None,
+            "last_attempt_at": (
+                state.last_attempt_at.isoformat() if state and state.last_attempt_at else None
+            ),
+            "last_error_code": state.last_error_code if state else None,
+        }
+
+    def connection_request_from_state(
+        self, state: RegistrationState, *, status: str | None = None
+    ) -> ConnectionRequest:
+        return ConnectionRequest(
+            request_id=state.request_id or "",
+            app_id=state.app_id,
+            status=status or state.status or "approved",
+            request_type=state.request_type,
+            oauth_client_id=state.oauth_client_id,
+            approved_scopes=state.approved_scopes,
+            approved_permissions=state.approved_permissions,
+        )
+
 
 class RegistrationManager:
     """Synchronous application registration and Browser Connect Intent manager."""
@@ -202,6 +432,13 @@ class RegistrationManager:
 
     def update_config(self, config: AuthConfig) -> None:
         self._logic.update_config(config)
+
+    def set_contract_support(self, supported: bool | None) -> None:
+        self._logic.set_contract_support(supported)
+
+    def get_diagnostic_snapshot(self) -> dict[str, Any]:
+        state = cast(RegistrationState | None, self._logic.store.load())
+        return self._logic.diagnostic_snapshot(state)
 
     def create_intent_challenge(
         self,
@@ -248,42 +485,221 @@ class RegistrationManager:
         challenge_id: str | None = None,
         return_to: str | None = None,
         state: str | None = None,
+        force_new: bool = False,
     ) -> PreparedConnectionIntent:
         mf = manifest or build_manifest_from_config(self._logic.config)
-        reg_state = self._logic.ensure_state_with_key(mf.app_id)
         effective_return_to = return_to or mf.redirect_uris[0]
-        effective_challenge = challenge_id or reg_state.challenge_id
-        pop = sign_intent_pop_assertion(
-            reg_state.instance_private_jwk,
-            app_id=mf.app_id,
-            return_to=effective_return_to,
-            state=state,
+        existing = cast(RegistrationState | None, self._logic.store.load())
+        effective_challenge = challenge_id or (existing.challenge_id if existing else None)
+        reg_state = cast(
+            RegistrationState,
+            self._logic.store.update(
+                self._logic.prepare_operation_updater(
+                    mf,
+                    verification_method,
+                    effective_challenge,
+                    effective_return_to,
+                    state,
+                    force_new=force_new,
+                )
+            ),
         )
-        body: dict[str, Any] = {
-            "manifest": mf.to_dict(),
-            "verification_method": verification_method,
-            "instance_public_key": reg_state.public_jwk(),
-            "pop_assertion": pop,
-            "return_to": effective_return_to,
-        }
-        if effective_challenge is not None:
-            body["challenge_id"] = effective_challenge
-        if state is not None:
-            body["state"] = state
+        body = self._logic.build_intent_body(
+            reg_state, mf, verification_method, effective_challenge, effective_return_to, state
+        )
         url = f"{self._logic.config.issuer}/api/v1/applications/register-requests/intents"
-        resp = self._transport.request("POST", url, context="Connect intent", json=body)
-        data = _parse_json(resp, context="Connect intent")
+        try:
+            resp = self._transport.request(
+                "POST", url, context="Connect intent", json=body, idempotent=True
+            )
+            data = _parse_json(resp, context="Connect intent")
+        except AuthError as exc:
+            self._logic.store.update(self._logic.record_error_updater(mf.app_id, exc.code))
+            raise
         intent_id = data.get("intent_id")
         authorize_url = data.get("authorize_url")
         if not isinstance(intent_id, str) or not isinstance(authorize_url, str):
             raise ResponseValidationError(
                 "Connect intent response missing intent_id or authorize_url"
             )
+        expires_at = parse_datetime(data.get("expires_at"))
+        self._logic.store.update(
+            self._logic.record_intent_updater(mf.app_id, intent_id, authorize_url, expires_at)
+        )
         return PreparedConnectionIntent(
             intent_id=intent_id,
             authorize_url=authorize_url,
-            expires_at=parse_datetime(data.get("expires_at")),
+            expires_at=expires_at,
+            operation_id=reg_state.operation_id,
         )
+
+    def get_registration_status(self, *, refresh: bool = False) -> RegistrationStatus:
+        state = cast(RegistrationState | None, self._logic.store.load())
+        if not refresh:
+            return self._logic.status_from_state(
+                state, fallback_app_id=self._logic.config.application_slug or ""
+            )
+        return self.resume_registration(auto_exchange=False)
+
+    def _complete_exchange(
+        self,
+        request_id: str,
+        *,
+        oauth_client_id: str | None,
+        challenge_id: str | None,
+        recovery_challenge_id: str | None,
+        app_id: str,
+    ) -> None:
+        try:
+            self._credentials.exchange_credentials(
+                request_id,
+                oauth_client_id=oauth_client_id,
+                challenge_id=challenge_id,
+            )
+        except CredentialsError as exc:
+            if exc.code == "exchange_token_consumed":
+                if recovery_challenge_id:
+                    self._credentials.recover_credentials(request_id, recovery_challenge_id)
+                    return
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        app_id,
+                        "exchange_token_consumed",
+                        recovery_status="credentials_recovery_required",
+                    )
+                )
+                raise RegistrationError(
+                    "Credentials were already issued; provide a recovery challenge to re-exchange",
+                    code="credentials_recovery_required",
+                    status_code=409,
+                    correlation_id=exc.correlation_id,
+                ) from None
+            raise
+
+    def resume_registration(
+        self,
+        *,
+        auto_exchange: bool = True,
+        recovery_challenge_id: str | None = None,
+    ) -> RegistrationStatus:
+        state = cast(RegistrationState | None, self._logic.store.load())
+        if self._logic.is_registered(state):
+            return self._logic.status_from_state(state)
+        if state is None or not state.operation_id:
+            if state is not None and state.request_id:
+                req = self.poll_status(state.request_id)
+                if req.status in {"approved", "partially_approved"} and auto_exchange:
+                    self._complete_exchange(
+                        req.request_id,
+                        oauth_client_id=req.oauth_client_id,
+                        challenge_id=state.challenge_id,
+                        recovery_challenge_id=recovery_challenge_id,
+                        app_id=state.app_id,
+                    )
+                updated = cast(RegistrationState | None, self._logic.store.load())
+                return self._logic.status_from_state(updated, fallback_app_id=state.app_id)
+            return RegistrationStatus(
+                app_id=(state.app_id if state else self._logic.config.application_slug or ""),
+                status="unregistered",
+            )
+        if self._logic.contract_supported is False:
+            self._logic.store.update(
+                self._logic.record_error_updater(
+                    state.app_id,
+                    "registration_recovery_unsupported",
+                    recovery_status="unsupported",
+                )
+            )
+            raise RegistrationError(
+                "Registration recovery is not supported by server",
+                code="registration_recovery_unsupported",
+            )
+        url = f"{self._logic.config.issuer}/api/v1/applications/register-requests/intents/recovery"
+        body = self._logic.build_recovery_body(state)
+        try:
+            resp = self._transport.request(
+                "POST", url, context="Registration recovery", json=body, idempotent=True
+            )
+            data = _parse_json(resp, context="Registration recovery")
+        except RegistrationError as exc:
+            if exc.status_code == 404 and exc.code == "registration_operation_not_found":
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        state.app_id, exc.code, recovery_status="not_found"
+                    )
+                )
+                return RegistrationStatus(
+                    app_id=state.app_id,
+                    status="unregistered",
+                    operation_id=state.operation_id,
+                )
+            if exc.status_code == 404:
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        state.app_id,
+                        "registration_recovery_unsupported",
+                        recovery_status="unsupported",
+                    )
+                )
+                raise RegistrationError(
+                    "Registration recovery is not supported by server",
+                    code="registration_recovery_unsupported",
+                    status_code=404,
+                    correlation_id=exc.correlation_id,
+                ) from None
+            self._logic.store.update(
+                self._logic.record_error_updater(
+                    state.app_id, exc.code, recovery_status="recovery_failed"
+                )
+            )
+            raise
+        except AuthError as exc:
+            self._logic.store.update(
+                self._logic.record_error_updater(
+                    state.app_id, exc.code, recovery_status="recovery_failed"
+                )
+            )
+            raise
+
+        updated = cast(
+            RegistrationState,
+            self._logic.store.update(self._logic.apply_recovery_updater(state.app_id, data)),
+        )
+        status_name = str(data.get("status") or updated.status or "awaiting_confirmation")
+        req_id = updated.request_id
+        if status_name in {"approved", "partially_approved"} and auto_exchange and req_id:
+            req = self.poll_status(req_id)
+            self._complete_exchange(
+                req.request_id,
+                oauth_client_id=req.oauth_client_id,
+                challenge_id=updated.challenge_id,
+                recovery_challenge_id=recovery_challenge_id,
+                app_id=updated.app_id,
+            )
+            reloaded_state: RegistrationState | None = self._logic.store.load()
+            if reloaded_state is not None:
+                updated = reloaded_state
+        elif status_name == "credentials_issued" and auto_exchange and req_id:
+            self.poll_status(req_id)
+            if recovery_challenge_id:
+                self._credentials.recover_credentials(req_id, recovery_challenge_id)
+                reloaded_after: RegistrationState | None = self._logic.store.load()
+                if reloaded_after is not None:
+                    updated = reloaded_after
+            else:
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        updated.app_id,
+                        "exchange_token_consumed",
+                        recovery_status="credentials_recovery_required",
+                    )
+                )
+                raise RegistrationError(
+                    "Credentials were already issued; provide a recovery challenge to re-exchange",
+                    code="credentials_recovery_required",
+                    status_code=409,
+                )
+        return self._logic.status_from_state(updated)
 
     def poll_status(self, request_id: str) -> ConnectionRequest:
         state = self._logic.store.load()
@@ -311,30 +727,52 @@ class RegistrationManager:
 
     def wait_for_approval(
         self,
-        request_id: str,
+        request_id: str | None = None,
         *,
         timeout: float = 60.0,
         poll_interval: float = 2.0,
         auto_exchange: bool = True,
+        recovery_challenge_id: str | None = None,
     ) -> ConnectionRequest:
         deadline = time.monotonic() + timeout
+        effective_req_id = request_id
         while True:
-            req = self.poll_status(request_id)
-            if req.status in {"approved", "partially_approved"}:
-                if auto_exchange:
-                    state = cast(RegistrationState | None, self._logic.store.load())
-                    if not self._logic.is_registered(state):
-                        self._credentials.exchange_credentials(
-                            request_id,
-                            oauth_client_id=req.oauth_client_id,
-                            challenge_id=state.challenge_id if state else None,
-                        )
-                return req
-            if req.status in {"rejected", "cancelled", "expired"}:
-                raise RegistrationError(
-                    f"Registration request {req.status}",
-                    code=f"registration_{req.status}",
+            if effective_req_id is None:
+                resumed = self.resume_registration(
+                    auto_exchange=auto_exchange,
+                    recovery_challenge_id=recovery_challenge_id,
                 )
+                if resumed.is_registered:
+                    state = cast(RegistrationState, self._logic.store.load())
+                    return self._logic.connection_request_from_state(state)
+                if resumed.status in {"rejected", "cancelled", "expired"}:
+                    raise RegistrationError(
+                        f"Registration request {resumed.status}",
+                        code=f"registration_{resumed.status}",
+                    )
+                if resumed.request_id:
+                    effective_req_id = resumed.request_id
+                    if resumed.status in {"approved", "partially_approved"}:
+                        return self.poll_status(effective_req_id)
+            else:
+                req = self.poll_status(effective_req_id)
+                if req.status in {"approved", "partially_approved"}:
+                    if auto_exchange:
+                        cur_state = cast(RegistrationState | None, self._logic.store.load())
+                        if not self._logic.is_registered(cur_state):
+                            self._complete_exchange(
+                                effective_req_id,
+                                oauth_client_id=req.oauth_client_id,
+                                challenge_id=cur_state.challenge_id if cur_state else None,
+                                recovery_challenge_id=recovery_challenge_id,
+                                app_id=req.app_id,
+                            )
+                    return req
+                if req.status in {"rejected", "cancelled", "expired"}:
+                    raise RegistrationError(
+                        f"Registration request {req.status}",
+                        code=f"registration_{req.status}",
+                    )
             if time.monotonic() >= deadline:
                 raise RegistrationPendingError(
                     "Registration request is still pending owner approval",
@@ -347,8 +785,9 @@ class RegistrationManager:
         manifest: AppManifest | None = None,
         *,
         auto_exchange: bool = True,
+        recovery_challenge_id: str | None = None,
     ) -> ConnectionRequest:
-        """Check local credentials or complete pending approved registration.
+        """Check local credentials or complete/resume pending registration.
 
         Uses distributed lock if configured to prevent duplicate concurrent registrations.
         """
@@ -362,22 +801,44 @@ class RegistrationManager:
             state = cast(RegistrationState | None, self._logic.store.load())
             if self._logic.is_registered(state):
                 assert state is not None
-                return ConnectionRequest(
-                    request_id=state.request_id or "",
-                    app_id=state.app_id,
-                    status="approved",
-                    oauth_client_id=state.oauth_client_id,
-                    approved_scopes=state.approved_scopes,
-                    approved_permissions=state.approved_permissions,
+                return self._logic.connection_request_from_state(state, status="approved")
+            if state is not None and state.operation_id:
+                resumed = self.resume_registration(
+                    auto_exchange=auto_exchange,
+                    recovery_challenge_id=recovery_challenge_id,
                 )
+                updated = cast(RegistrationState | None, self._logic.store.load())
+                if resumed.is_registered and updated is not None:
+                    return self._logic.connection_request_from_state(updated)
+                if resumed.status in {"approved", "partially_approved"} and updated is not None:
+                    return self._logic.connection_request_from_state(
+                        updated, status=resumed.status
+                    )
+                if resumed.status in {"rejected", "cancelled", "expired"}:
+                    raise RegistrationError(
+                        f"Registration request {resumed.status}",
+                        code=f"registration_{resumed.status}",
+                    )
+                if resumed.status == "awaiting_confirmation":
+                    raise RegistrationPendingError(
+                        "Registration intent is awaiting owner confirmation",
+                        code="registration_awaiting_confirmation",
+                    )
+                if resumed.status == "pending":
+                    raise RegistrationPendingError(
+                        "Registration request is pending owner approval",
+                        code="registration_pending",
+                    )
             if state is not None and state.request_id:
                 req = self.poll_status(state.request_id)
                 if req.status in {"approved", "partially_approved"}:
                     if auto_exchange:
-                        self._credentials.exchange_credentials(
+                        self._complete_exchange(
                             req.request_id,
                             oauth_client_id=req.oauth_client_id,
                             challenge_id=state.challenge_id,
+                            recovery_challenge_id=recovery_challenge_id,
+                            app_id=state.app_id,
                         )
                     return req
                 if req.status in {"rejected", "cancelled", "expired"}:
@@ -419,6 +880,21 @@ class AsyncRegistrationManager:
 
     def update_config(self, config: AuthConfig) -> None:
         self._logic.update_config(config)
+
+    def set_contract_support(self, supported: bool | None) -> None:
+        self._logic.set_contract_support(supported)
+
+    def get_diagnostic_snapshot(self) -> dict[str, Any] | None:
+        res = self._logic.store.load()
+        if inspect.isawaitable(res):
+            if hasattr(res, "close"):
+                res.close()
+            return None
+        return self._logic.diagnostic_snapshot(cast(RegistrationState | None, res))
+
+    async def aget_diagnostic_snapshot(self) -> dict[str, Any]:
+        state = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
+        return self._logic.diagnostic_snapshot(state)
 
     async def create_intent_challenge(
         self,
@@ -465,42 +941,249 @@ class AsyncRegistrationManager:
         challenge_id: str | None = None,
         return_to: str | None = None,
         state: str | None = None,
+        force_new: bool = False,
     ) -> PreparedConnectionIntent:
         mf = manifest or build_manifest_from_config(self._logic.config)
-        reg_state = await self._logic.aensure_state_with_key(mf.app_id)
         effective_return_to = return_to or mf.redirect_uris[0]
-        effective_challenge = challenge_id or reg_state.challenge_id
-        pop = sign_intent_pop_assertion(
-            reg_state.instance_private_jwk,
-            app_id=mf.app_id,
-            return_to=effective_return_to,
-            state=state,
+        existing = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
+        effective_challenge = challenge_id or (existing.challenge_id if existing else None)
+        reg_state = cast(
+            RegistrationState,
+            await _maybe_await(
+                self._logic.store.update(
+                    self._logic.prepare_operation_updater(
+                        mf,
+                        verification_method,
+                        effective_challenge,
+                        effective_return_to,
+                        state,
+                        force_new=force_new,
+                    )
+                )
+            ),
         )
-        body: dict[str, Any] = {
-            "manifest": mf.to_dict(),
-            "verification_method": verification_method,
-            "instance_public_key": reg_state.public_jwk(),
-            "pop_assertion": pop,
-            "return_to": effective_return_to,
-        }
-        if effective_challenge is not None:
-            body["challenge_id"] = effective_challenge
-        if state is not None:
-            body["state"] = state
+        body = self._logic.build_intent_body(
+            reg_state, mf, verification_method, effective_challenge, effective_return_to, state
+        )
         url = f"{self._logic.config.issuer}/api/v1/applications/register-requests/intents"
-        resp = await self._transport.request("POST", url, context="Connect intent", json=body)
-        data = _parse_json(resp, context="Connect intent")
+        try:
+            resp = await self._transport.request(
+                "POST", url, context="Connect intent", json=body, idempotent=True
+            )
+            data = _parse_json(resp, context="Connect intent")
+        except AuthError as exc:
+            await _maybe_await(
+                self._logic.store.update(self._logic.record_error_updater(mf.app_id, exc.code))
+            )
+            raise
         intent_id = data.get("intent_id")
         authorize_url = data.get("authorize_url")
         if not isinstance(intent_id, str) or not isinstance(authorize_url, str):
             raise ResponseValidationError(
                 "Connect intent response missing intent_id or authorize_url"
             )
+        expires_at = parse_datetime(data.get("expires_at"))
+        await _maybe_await(
+            self._logic.store.update(
+                self._logic.record_intent_updater(mf.app_id, intent_id, authorize_url, expires_at)
+            )
+        )
         return PreparedConnectionIntent(
             intent_id=intent_id,
             authorize_url=authorize_url,
-            expires_at=parse_datetime(data.get("expires_at")),
+            expires_at=expires_at,
+            operation_id=reg_state.operation_id,
         )
+
+    async def get_registration_status(self, *, refresh: bool = False) -> RegistrationStatus:
+        state = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
+        if not refresh:
+            return self._logic.status_from_state(
+                state, fallback_app_id=self._logic.config.application_slug or ""
+            )
+        return await self.resume_registration(auto_exchange=False)
+
+    async def _complete_exchange(
+        self,
+        request_id: str,
+        *,
+        oauth_client_id: str | None,
+        challenge_id: str | None,
+        recovery_challenge_id: str | None,
+        app_id: str,
+    ) -> None:
+        try:
+            await self._credentials.exchange_credentials(
+                request_id,
+                oauth_client_id=oauth_client_id,
+                challenge_id=challenge_id,
+            )
+        except CredentialsError as exc:
+            if exc.code == "exchange_token_consumed":
+                if recovery_challenge_id:
+                    await self._credentials.recover_credentials(request_id, recovery_challenge_id)
+                    return
+                await _maybe_await(
+                    self._logic.store.update(
+                        self._logic.record_error_updater(
+                            app_id,
+                            "exchange_token_consumed",
+                            recovery_status="credentials_recovery_required",
+                        )
+                    )
+                )
+                raise RegistrationError(
+                    "Credentials were already issued; provide a recovery challenge to re-exchange",
+                    code="credentials_recovery_required",
+                    status_code=409,
+                    correlation_id=exc.correlation_id,
+                ) from None
+            raise
+
+    async def resume_registration(
+        self,
+        *,
+        auto_exchange: bool = True,
+        recovery_challenge_id: str | None = None,
+    ) -> RegistrationStatus:
+        state = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
+        if self._logic.is_registered(state):
+            return self._logic.status_from_state(state)
+        if state is None or not state.operation_id:
+            if state is not None and state.request_id:
+                req = await self.poll_status(state.request_id)
+                if req.status in {"approved", "partially_approved"} and auto_exchange:
+                    await self._complete_exchange(
+                        req.request_id,
+                        oauth_client_id=req.oauth_client_id,
+                        challenge_id=state.challenge_id,
+                        recovery_challenge_id=recovery_challenge_id,
+                        app_id=state.app_id,
+                    )
+                updated = cast(
+                    RegistrationState | None, await _maybe_await(self._logic.store.load())
+                )
+                return self._logic.status_from_state(updated, fallback_app_id=state.app_id)
+            return RegistrationStatus(
+                app_id=(state.app_id if state else self._logic.config.application_slug or ""),
+                status="unregistered",
+            )
+        if self._logic.contract_supported is False:
+            await _maybe_await(
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        state.app_id,
+                        "registration_recovery_unsupported",
+                        recovery_status="unsupported",
+                    )
+                )
+            )
+            raise RegistrationError(
+                "Registration recovery is not supported by server",
+                code="registration_recovery_unsupported",
+            )
+        url = f"{self._logic.config.issuer}/api/v1/applications/register-requests/intents/recovery"
+        body = self._logic.build_recovery_body(state)
+        try:
+            resp = await self._transport.request(
+                "POST", url, context="Registration recovery", json=body, idempotent=True
+            )
+            data = _parse_json(resp, context="Registration recovery")
+        except RegistrationError as exc:
+            if exc.status_code == 404 and exc.code == "registration_operation_not_found":
+                await _maybe_await(
+                    self._logic.store.update(
+                        self._logic.record_error_updater(
+                            state.app_id, exc.code, recovery_status="not_found"
+                        )
+                    )
+                )
+                return RegistrationStatus(
+                    app_id=state.app_id,
+                    status="unregistered",
+                    operation_id=state.operation_id,
+                )
+            if exc.status_code == 404:
+                await _maybe_await(
+                    self._logic.store.update(
+                        self._logic.record_error_updater(
+                            state.app_id,
+                            "registration_recovery_unsupported",
+                            recovery_status="unsupported",
+                        )
+                    )
+                )
+                raise RegistrationError(
+                    "Registration recovery is not supported by server",
+                    code="registration_recovery_unsupported",
+                    status_code=404,
+                    correlation_id=exc.correlation_id,
+                ) from None
+            await _maybe_await(
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        state.app_id, exc.code, recovery_status="recovery_failed"
+                    )
+                )
+            )
+            raise
+        except AuthError as exc:
+            await _maybe_await(
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        state.app_id, exc.code, recovery_status="recovery_failed"
+                    )
+                )
+            )
+            raise
+
+        updated = cast(
+            RegistrationState,
+            await _maybe_await(
+                self._logic.store.update(self._logic.apply_recovery_updater(state.app_id, data))
+            ),
+        )
+        status_name = str(data.get("status") or updated.status or "awaiting_confirmation")
+        req_id = updated.request_id
+        if status_name in {"approved", "partially_approved"} and auto_exchange and req_id:
+            req = await self.poll_status(req_id)
+            await self._complete_exchange(
+                req.request_id,
+                oauth_client_id=req.oauth_client_id,
+                challenge_id=updated.challenge_id,
+                recovery_challenge_id=recovery_challenge_id,
+                app_id=updated.app_id,
+            )
+            reloaded_state: RegistrationState | None = await _maybe_await(
+                self._logic.store.load()
+            )
+            if reloaded_state is not None:
+                updated = reloaded_state
+        elif status_name == "credentials_issued" and auto_exchange and req_id:
+            await self.poll_status(req_id)
+            if recovery_challenge_id:
+                await self._credentials.recover_credentials(req_id, recovery_challenge_id)
+                reloaded_after: RegistrationState | None = await _maybe_await(
+                    self._logic.store.load()
+                )
+                if reloaded_after is not None:
+                    updated = reloaded_after
+            else:
+                await _maybe_await(
+                    self._logic.store.update(
+                        self._logic.record_error_updater(
+                            updated.app_id,
+                            "exchange_token_consumed",
+                            recovery_status="credentials_recovery_required",
+                        )
+                    )
+                )
+                raise RegistrationError(
+                    "Credentials were already issued; provide a recovery challenge to re-exchange",
+                    code="credentials_recovery_required",
+                    status_code=409,
+                )
+        return self._logic.status_from_state(updated)
 
     async def poll_status(self, request_id: str) -> ConnectionRequest:
         state = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
@@ -528,32 +1211,56 @@ class AsyncRegistrationManager:
 
     async def wait_for_approval(
         self,
-        request_id: str,
+        request_id: str | None = None,
         *,
         timeout: float = 60.0,
         poll_interval: float = 2.0,
         auto_exchange: bool = True,
+        recovery_challenge_id: str | None = None,
     ) -> ConnectionRequest:
         deadline = time.monotonic() + timeout
+        effective_req_id = request_id
         while True:
-            req = await self.poll_status(request_id)
-            if req.status in {"approved", "partially_approved"}:
-                if auto_exchange:
-                    state = cast(
-                        RegistrationState | None, await _maybe_await(self._logic.store.load())
-                    )
-                    if not self._logic.is_registered(state):
-                        await self._credentials.exchange_credentials(
-                            request_id,
-                            oauth_client_id=req.oauth_client_id,
-                            challenge_id=state.challenge_id if state else None,
-                        )
-                return req
-            if req.status in {"rejected", "cancelled", "expired"}:
-                raise RegistrationError(
-                    f"Registration request {req.status}",
-                    code=f"registration_{req.status}",
+            if effective_req_id is None:
+                resumed = await self.resume_registration(
+                    auto_exchange=auto_exchange,
+                    recovery_challenge_id=recovery_challenge_id,
                 )
+                if resumed.is_registered:
+                    state = cast(
+                        RegistrationState, await _maybe_await(self._logic.store.load())
+                    )
+                    return self._logic.connection_request_from_state(state)
+                if resumed.status in {"rejected", "cancelled", "expired"}:
+                    raise RegistrationError(
+                        f"Registration request {resumed.status}",
+                        code=f"registration_{resumed.status}",
+                    )
+                if resumed.request_id:
+                    effective_req_id = resumed.request_id
+                    if resumed.status in {"approved", "partially_approved"}:
+                        return await self.poll_status(effective_req_id)
+            else:
+                req = await self.poll_status(effective_req_id)
+                if req.status in {"approved", "partially_approved"}:
+                    if auto_exchange:
+                        cur_state = cast(
+                            RegistrationState | None, await _maybe_await(self._logic.store.load())
+                        )
+                        if not self._logic.is_registered(cur_state):
+                            await self._complete_exchange(
+                                effective_req_id,
+                                oauth_client_id=req.oauth_client_id,
+                                challenge_id=cur_state.challenge_id if cur_state else None,
+                                recovery_challenge_id=recovery_challenge_id,
+                                app_id=req.app_id,
+                            )
+                    return req
+                if req.status in {"rejected", "cancelled", "expired"}:
+                    raise RegistrationError(
+                        f"Registration request {req.status}",
+                        code=f"registration_{req.status}",
+                    )
             if time.monotonic() >= deadline:
                 raise RegistrationPendingError(
                     "Registration request is still pending owner approval",
@@ -566,6 +1273,7 @@ class AsyncRegistrationManager:
         manifest: AppManifest | None = None,
         *,
         auto_exchange: bool = True,
+        recovery_challenge_id: str | None = None,
     ) -> ConnectionRequest:
         owner = str(uuid4())
         lock_key = (
@@ -577,22 +1285,46 @@ class AsyncRegistrationManager:
             state = cast(RegistrationState | None, await _maybe_await(self._logic.store.load()))
             if self._logic.is_registered(state):
                 assert state is not None
-                return ConnectionRequest(
-                    request_id=state.request_id or "",
-                    app_id=state.app_id,
-                    status="approved",
-                    oauth_client_id=state.oauth_client_id,
-                    approved_scopes=state.approved_scopes,
-                    approved_permissions=state.approved_permissions,
+                return self._logic.connection_request_from_state(state, status="approved")
+            if state is not None and state.operation_id:
+                resumed = await self.resume_registration(
+                    auto_exchange=auto_exchange,
+                    recovery_challenge_id=recovery_challenge_id,
                 )
+                updated = cast(
+                    RegistrationState | None, await _maybe_await(self._logic.store.load())
+                )
+                if resumed.is_registered and updated is not None:
+                    return self._logic.connection_request_from_state(updated)
+                if resumed.status in {"approved", "partially_approved"} and updated is not None:
+                    return self._logic.connection_request_from_state(
+                        updated, status=resumed.status
+                    )
+                if resumed.status in {"rejected", "cancelled", "expired"}:
+                    raise RegistrationError(
+                        f"Registration request {resumed.status}",
+                        code=f"registration_{resumed.status}",
+                    )
+                if resumed.status == "awaiting_confirmation":
+                    raise RegistrationPendingError(
+                        "Registration intent is awaiting owner confirmation",
+                        code="registration_awaiting_confirmation",
+                    )
+                if resumed.status == "pending":
+                    raise RegistrationPendingError(
+                        "Registration request is pending owner approval",
+                        code="registration_pending",
+                    )
             if state is not None and state.request_id:
                 req = await self.poll_status(state.request_id)
                 if req.status in {"approved", "partially_approved"}:
                     if auto_exchange:
-                        await self._credentials.exchange_credentials(
+                        await self._complete_exchange(
                             req.request_id,
                             oauth_client_id=req.oauth_client_id,
                             challenge_id=state.challenge_id,
+                            recovery_challenge_id=recovery_challenge_id,
+                            app_id=state.app_id,
                         )
                     return req
                 if req.status in {"rejected", "cancelled", "expired"}:

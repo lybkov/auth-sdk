@@ -110,6 +110,11 @@ def check_contract_compatibility(
     ic_str = str(ic_ver) if isinstance(ic_ver, str) else None
     diag_supported = isinstance(diag_ver, str) or bool(discovery.get("diagnostics_endpoint"))
     del_supported = isinstance(del_ver, str) or bool(discovery.get("data_deletion_supported"))
+    reg_rec_ver = discovery.get("auth_registration_recovery_version")
+    reg_rec_str = str(reg_rec_ver) if isinstance(reg_rec_ver, str) else None
+    reg_rec_supported = bool(discovery.get("auth_registration_recovery_supported")) or (
+        reg_rec_str is not None
+    )
 
     if api_str is not None and api_str not in {"v1", "v2"}:
         return CompatibilityReport(
@@ -119,6 +124,8 @@ def check_contract_compatibility(
             integration_contract_version=ic_str,
             diagnostics_supported=diag_supported,
             data_deletion_supported=del_supported,
+            registration_recovery_supported=reg_rec_supported,
+            registration_recovery_version=reg_rec_str,
             reason=f"Unsupported auth_api_version: {api_str}",
         )
 
@@ -152,6 +159,8 @@ def check_contract_compatibility(
                 integration_contract_version=ic_str,
                 diagnostics_supported=diag_supported,
                 data_deletion_supported=del_supported,
+                registration_recovery_supported=reg_rec_supported,
+                registration_recovery_version=reg_rec_str,
                 warnings=tuple(warnings),
             )
         if not diag_supported:
@@ -163,6 +172,8 @@ def check_contract_compatibility(
                 integration_contract_version=ic_str,
                 diagnostics_supported=False,
                 data_deletion_supported=del_supported,
+                registration_recovery_supported=reg_rec_supported,
+                registration_recovery_version=reg_rec_str,
                 warnings=tuple(warnings),
             )
         return CompatibilityReport(
@@ -172,6 +183,8 @@ def check_contract_compatibility(
             integration_contract_version=ic_str,
             diagnostics_supported=diag_supported,
             data_deletion_supported=del_supported,
+            registration_recovery_supported=reg_rec_supported,
+            registration_recovery_version=reg_rec_str,
         )
 
     warnings.append("Issuer did not advertise auth_integration_contract_version")
@@ -182,6 +195,8 @@ def check_contract_compatibility(
         integration_contract_version=None,
         diagnostics_supported=diag_supported,
         data_deletion_supported=del_supported,
+        registration_recovery_supported=reg_rec_supported,
+        registration_recovery_version=reg_rec_str,
         warnings=tuple(warnings),
     )
 

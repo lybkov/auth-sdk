@@ -49,6 +49,12 @@ print(res.migrated_sessions, res.skipped_sessions, res.lock_busy, res.lock_lost)
 
 ## 3. Соответствие импортов
 
+## 4. Обновление с `0.4.0` на `0.5.0`
+
+- **Миграция `RegistrationState`:** все новые поля (`operation_id`, `intent_id`, `authorize_url`, `request_hash`, `expires_at`, `verification_method`, `return_to`, `state_hash`, `last_attempt_at`, `last_error_code`, `recovery_status`) опциональны и автоматически читаются как `None` из состояния 0.4.0 без потери `client_id`, `client_secret` и ключей.
+- **Совместимость с Auth 1.4:** при отсутствии `auth_registration_recovery_supported=true` в discovery метод `resume_registration()` явно выбрасывает `RegistrationError(code="registration_recovery_unsupported")`.
+- **Публичный API:** `ensure_registered()`, `prepare_connect_intent()` и `wait_for_approval()` полностью обратно совместимы с вызовами 0.4.0; добавлены `resume_registration()` и `get_registration_status()`.
+
 | Старый `auth_sdk` | Новый `lybkov_auth` |
 |---|---|
 | `AuthSDK` / `AsyncAuthSDK` | `AuthClient` / `AsyncAuthClient` |

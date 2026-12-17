@@ -47,6 +47,11 @@ def create_example_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/registration-status")
+    async def registration_status() -> dict[str, object]:
+        st = await auth.client.registration.get_registration_status()
+        return {"app_id": st.app_id, "status": st.status, "is_registered": st.is_registered}
+
     @app.get("/api/profile")
     async def profile(user: UserContext = Depends(auth.require_user)) -> dict[str, object]:
         return {"subject": user.subject, "issuer": user.issuer, "roles": list(user.roles)}

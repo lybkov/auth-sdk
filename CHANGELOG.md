@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 (2026-12-17)
+
+- **Registration Recovery 1.0 (Integration Contract 1.5):** Added durable `operation_id`, `intent_id`, `authorize_url`, `request_hash`, `expires_at`, `verification_method`, `return_to`, `state_hash`, `last_attempt_at`, `last_error_code`, and `recovery_status` to `RegistrationState` (with seamless migration from SDK 0.4.0).
+- **Idempotent Intent & Resume API:** `prepare_connect_intent()` persists `operation_id` and `request_hash` before sending `POST /intents`; added `resume_registration()` and `get_registration_status()` on `RegistrationManager` / `AsyncRegistrationManager`; `ensure_registered()` and `wait_for_approval()` automatically resume durable operations across network errors and restarts.
+- **Lost Credentials Exchange Recovery:** Added `credentials_recovery_required` handling for `409 exchange_token_consumed` and `status == "credentials_issued"` with optional `recovery_challenge_id` recovery via `recover-exchange` -> `exchange-credentials`.
+- **Discovery & Diagnostics:** Extended `CompatibilityReport` with `registration_recovery_supported` / `registration_recovery_version`, and integrated registration recovery diagnostics into `DiagnosticReport` and `well_known_payload()`.
+
 ## 0.4.0 (2026-12-17)
 
 - **Integration Contract 1.4 & Version Sync:** Updated `SUPPORTED_INTEGRATION_CONTRACT_MINOR = 4`, aligned `DiagnosticsService` (`SDK_VERSION = __version__`, `integration_contract_version = "1.4"`) and `AuthConfig.user_agent` via single-source `_version.py`.

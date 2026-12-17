@@ -28,6 +28,7 @@ from .registration import (
     ManifestPermission,
     PreparedConnectionIntent,
     RegistrationState,
+    RegistrationStatus,
 )
 from .session import (
     AuthorizationRequest,
@@ -71,6 +72,7 @@ __all__ = [
     "PreparedConnectionIntent",
     "ProfilePicture",
     "RegistrationState",
+    "RegistrationStatus",
     "RetentionCategory",
     "RetentionReason",
     "SdkInfo",
