@@ -100,6 +100,8 @@ def test_t01_t03_t04_t05_t14_t20_t24_lost_intent_response_and_restart() -> None:
                         "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
                     },
                 )
+            if path.endswith("/register-requests/intents/recovery/credentials"):
+                return httpx.Response(404, json={"error": "not_found"})
             if path.endswith("/register-requests/intents/recovery"):
                 recovery_posts += 1
                 body = json.loads(request.content.decode())
@@ -203,6 +205,8 @@ def test_t02_t07_t08_t09_t10_t11_t18_t19_t21_sync_and_credentials_loss_recovery(
                     "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
                 },
             )
+        if path.endswith("/register-requests/intents/recovery/credentials"):
+            return httpx.Response(404, json={"error": "not_found"})
         if path.endswith("/register-requests/intents/recovery"):
             body = json.loads(request.content.decode())
             return httpx.Response(

@@ -1,6 +1,6 @@
-# Registration Recovery 1.0 (`lybkov-auth` 0.5.0)
+# Registration Recovery 1.1 (`lybkov-auth` 0.5.1)
 
-`lybkov-auth` 0.5.0 supports **Registration Recovery 1.0** (Auth Integration Contract `1.5`), allowing applications to recover cleanly from network timeouts, lost responses, and process restarts during Browser Connect Intent registration and credential exchange.
+`lybkov-auth` 0.5.1 supports **Registration Recovery 1.1** (Auth Integration Contract `1.6`), providing fully automatic server-to-server recovery of lost `exchange-credentials` responses without owner browser sessions or manual `recovery_challenge_id`.
 
 ## Durable `RegistrationState`
 
@@ -21,12 +21,14 @@ Both `RegistrationManager` (sync) and `AsyncRegistrationManager` (async) provide
 - `ensure_registered(..., recovery_challenge_id: str | None = None) -> ConnectionRequest`: automatically invokes `resume_registration()` when `operation_id` is present and credentials are not yet stored.
 - `wait_for_approval(request_id: str | None = None, ..., recovery_challenge_id: str | None = None) -> ConnectionRequest`: can wait without a pre-known `request_id` by polling `resume_registration()` until owner confirmation.
 
-## Lost `exchange-credentials` Response
+## Lost `exchange-credentials` Response (Automatic Recovery 1.1)
 
-If Auth already issued credentials (`status == "credentials_issued"` or `409 exchange_token_consumed`) but the client lost the response:
-1. `ensure_registered()` / `resume_registration()` raises `RegistrationError(code="credentials_recovery_required", status_code=409)` and records `recovery_status="credentials_recovery_required"`.
-2. Obtain a verified `purpose="recovery"` `challenge_id` for the application.
-3. Call `ensure_registered(recovery_challenge_id=...)` or `resume_registration(recovery_challenge_id=...)` (which calls `POST /{request_id}/recover-exchange` followed by `POST /{request_id}/exchange-credentials`).
+If Auth already issued credentials (`status == "credentials_issued"` or `409 exchange_token_consumed`) and `auto_recovery_available` is `True`:
+1. `ensure_registered()` / `resume_registration()` automatically calls `POST /api/v1/applications/register-requests/intents/recovery/credentials` signed with the original registration key (`operation_id`, `request_hash`, fresh `jti`).
+2. Auth revokes the unacknowledged `ClientCredential` and returns fresh `{client_id, client_secret}`, which the SDK atomically persists.
+3. No owner session, CSRF, or manual `recovery_challenge_id` is required (within the 15-minute window and 5-attempt limit while `last_used_at IS NULL`).
+
+If automatic recovery is unavailable (`credentials_already_active`, `recovery_window_expired`, `recovery_limit_exceeded`, `access_revoked`, or Auth `1.5` / Recovery `1.0`), the SDK records `auto_recovery_available=False` and `auto_recovery_reason`, raising `RegistrationError` so the owner can complete manual `DomainVerificationChallenge` recovery (`ensure_registered(recovery_challenge_id=...)`).
 
 ## Backwards Compatibility (Integration Contract 1.4)
 

@@ -50,7 +50,12 @@ def create_example_app(
     @app.get("/api/registration-status")
     async def registration_status() -> dict[str, object]:
         st = await auth.client.registration.get_registration_status()
-        return {"app_id": st.app_id, "status": st.status, "is_registered": st.is_registered}
+        return {
+            "app_id": st.app_id,
+            "status": st.status,
+            "is_registered": st.is_registered,
+            "auto_recovery_available": st.auto_recovery_available,
+        }
 
     @app.get("/api/profile")
     async def profile(user: UserContext = Depends(auth.require_user)) -> dict[str, object]:

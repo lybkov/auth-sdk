@@ -15,7 +15,7 @@ from uuid import uuid4
 import httpx
 
 from ..config import AuthConfig
-from ..credentials.manager import AsyncCredentialsManager, CredentialsManager
+from ..credentials.manager import AsyncCredentialsManager, CredentialsManager, _extract_exchanged
 from ..credentials.pop import (
     compute_registration_request_hash,
     generate_instance_keypair,
@@ -57,7 +57,7 @@ def _parse_json(response: httpx.Response, *, context: str) -> dict[str, Any]:
         with suppress(ValueError):
             payload = response.json()
         code = extract_error_code(payload)
-        if response.status_code in (400, 403, 404, 409, 422):
+        if response.status_code in (400, 403, 404, 409, 410, 422):
             raise RegistrationError(
                 f"{context} failed ({code or response.status_code})",
                 code=code or "registration_error",
@@ -127,12 +127,16 @@ class _RegistrationLogic:
         self.config = config
         self.store: Any = store
         self.contract_supported: bool | None = None
+        self.contract_version: str | None = None
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
 
-    def set_contract_support(self, supported: bool | None) -> None:
+    def set_contract_support(
+        self, supported: bool | None, version: str | None = None
+    ) -> None:
         self.contract_supported = supported
+        self.contract_version = version
 
     def _ensure_state_updater(
         self, app_id: str
@@ -342,8 +346,14 @@ class _RegistrationLogic:
             auth_url = data.get("authorize_url")
             st.authorize_url = auth_url if isinstance(auth_url, str) and auth_url else None
             st.recovery_status = "recovered"
-            st.last_error_code = None
             st.last_attempt_at = utcnow()
+            if isinstance(data.get("auto_recovery_available"), bool):
+                st.auto_recovery_available = data["auto_recovery_available"]
+                if st.auto_recovery_available:
+                    st.auto_recovery_reason = None
+                    st.last_error_code = None
+            elif st.auto_recovery_available is not False:
+                st.last_error_code = None
             return st
 
         return _save
@@ -382,6 +392,8 @@ class _RegistrationLogic:
             oauth_client_id=state.oauth_client_id,
             requires_owner_confirmation=(st_name == "awaiting_confirmation"),
             is_registered=False,
+            auto_recovery_available=state.auto_recovery_available,
+            auto_recovery_reason=state.auto_recovery_reason,
         )
 
     def diagnostic_snapshot(self, state: RegistrationState | None) -> dict[str, Any]:
@@ -391,6 +403,9 @@ class _RegistrationLogic:
         return {
             "stage": status.status,
             "contract_available": self.contract_supported,
+            "registration_recovery_version": self.contract_version,
+            "auto_recovery_available": status.auto_recovery_available,
+            "auto_recovery_reason": status.auto_recovery_reason,
             "requires_owner_confirmation": status.requires_owner_confirmation,
             "recovery_status": state.recovery_status if state else None,
             "last_attempt_at": (
@@ -398,6 +413,26 @@ class _RegistrationLogic:
             ),
             "last_error_code": state.last_error_code if state else None,
         }
+
+    def record_auto_recovery_updater(
+        self,
+        app_id: str,
+        *,
+        available: bool,
+        reason: str | None,
+        recovery_status: str,
+        error_code: str | None,
+    ) -> Callable[[RegistrationState | None], RegistrationState]:
+        def _save(current: RegistrationState | None) -> RegistrationState:
+            st = current or RegistrationState(app_id=app_id)
+            st.auto_recovery_available = available
+            st.auto_recovery_reason = reason
+            st.recovery_status = recovery_status
+            st.last_error_code = error_code
+            st.last_attempt_at = utcnow()
+            return st
+
+        return _save
 
     def connection_request_from_state(
         self, state: RegistrationState, *, status: str | None = None
@@ -433,8 +468,10 @@ class RegistrationManager:
     def update_config(self, config: AuthConfig) -> None:
         self._logic.update_config(config)
 
-    def set_contract_support(self, supported: bool | None) -> None:
-        self._logic.set_contract_support(supported)
+    def set_contract_support(
+        self, supported: bool | None, version: str | None = None
+    ) -> None:
+        self._logic.set_contract_support(supported, version)
 
     def get_diagnostic_snapshot(self) -> dict[str, Any]:
         state = cast(RegistrationState | None, self._logic.store.load())
@@ -541,6 +578,103 @@ class RegistrationManager:
             )
         return self.resume_registration(auto_exchange=False)
 
+    def _auto_recover_credentials(
+        self,
+        state: RegistrationState,
+        request_id: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> None:
+        if state.auto_recovery_available is False:
+            raise RegistrationError(
+                "Automatic credential recovery is unavailable; manual recovery required",
+                code=state.auto_recovery_reason or "credentials_recovery_required",
+                status_code=409,
+                correlation_id=correlation_id,
+            )
+        if self._logic.contract_version == "1.0":
+            self._logic.store.update(
+                self._logic.record_auto_recovery_updater(
+                    state.app_id,
+                    available=False,
+                    reason="registration_recovery_1_1_unsupported",
+                    recovery_status="credentials_recovery_required",
+                    error_code="exchange_token_consumed",
+                )
+            )
+            raise RegistrationError(
+                "Credentials were already issued; provide a recovery challenge to re-exchange",
+                code="credentials_recovery_required",
+                status_code=409,
+                correlation_id=correlation_id,
+            )
+        url = (
+            f"{self._logic.config.issuer}/api/v1/applications/register-requests"
+            "/intents/recovery/credentials"
+        )
+        body = self._logic.build_recovery_body(state)
+        try:
+            resp = self._transport.request(
+                "POST",
+                url,
+                context="Registration credentials recovery",
+                json=body,
+                idempotent=False,
+            )
+            data = _parse_json(resp, context="Registration credentials recovery")
+        except RegistrationError as exc:
+            if exc.status_code == 404 and exc.code != "registration_operation_not_found":
+                self._logic.store.update(
+                    self._logic.record_auto_recovery_updater(
+                        state.app_id,
+                        available=False,
+                        reason="registration_recovery_1_1_unsupported",
+                        recovery_status="credentials_recovery_required",
+                        error_code=exc.code,
+                    )
+                )
+                raise RegistrationError(
+                    "Credentials were already issued; provide a recovery challenge to re-exchange",
+                    code="credentials_recovery_required",
+                    status_code=409,
+                    correlation_id=exc.correlation_id,
+                ) from None
+            rec_status = (
+                "access_revoked"
+                if exc.code in {"access_revoked", "application_inactive"}
+                else "manual_recovery_required"
+            )
+            self._logic.store.update(
+                self._logic.record_auto_recovery_updater(
+                    state.app_id,
+                    available=False,
+                    reason=exc.code,
+                    recovery_status=rec_status,
+                    error_code=exc.code,
+                )
+            )
+            raise
+        except AuthError as exc:
+            if exc.code == "recovery_limit_exceeded":
+                self._logic.store.update(
+                    self._logic.record_auto_recovery_updater(
+                        state.app_id,
+                        available=False,
+                        reason=exc.code,
+                        recovery_status="manual_recovery_required",
+                        error_code=exc.code,
+                    )
+                )
+            else:
+                self._logic.store.update(
+                    self._logic.record_error_updater(
+                        state.app_id, exc.code, recovery_status="recovery_failed"
+                    )
+                )
+            raise
+        exchanged = _extract_exchanged(data)
+        self._credentials._logic.commit_exchanged(request_id, exchanged)
+
     def _complete_exchange(
         self,
         request_id: str,
@@ -560,6 +694,12 @@ class RegistrationManager:
             if exc.code == "exchange_token_consumed":
                 if recovery_challenge_id:
                     self._credentials.recover_credentials(request_id, recovery_challenge_id)
+                    return
+                state = cast(RegistrationState | None, self._logic.store.load())
+                if state is not None and state.operation_id:
+                    self._auto_recover_credentials(
+                        state, request_id, correlation_id=exc.correlation_id
+                    )
                     return
                 self._logic.store.update(
                     self._logic.record_error_updater(
@@ -683,22 +823,11 @@ class RegistrationManager:
             self.poll_status(req_id)
             if recovery_challenge_id:
                 self._credentials.recover_credentials(req_id, recovery_challenge_id)
-                reloaded_after: RegistrationState | None = self._logic.store.load()
-                if reloaded_after is not None:
-                    updated = reloaded_after
             else:
-                self._logic.store.update(
-                    self._logic.record_error_updater(
-                        updated.app_id,
-                        "exchange_token_consumed",
-                        recovery_status="credentials_recovery_required",
-                    )
-                )
-                raise RegistrationError(
-                    "Credentials were already issued; provide a recovery challenge to re-exchange",
-                    code="credentials_recovery_required",
-                    status_code=409,
-                )
+                self._auto_recover_credentials(updated, req_id)
+            reloaded_after: RegistrationState | None = self._logic.store.load()
+            if reloaded_after is not None:
+                updated = reloaded_after
         return self._logic.status_from_state(updated)
 
     def poll_status(self, request_id: str) -> ConnectionRequest:
@@ -881,8 +1010,10 @@ class AsyncRegistrationManager:
     def update_config(self, config: AuthConfig) -> None:
         self._logic.update_config(config)
 
-    def set_contract_support(self, supported: bool | None) -> None:
-        self._logic.set_contract_support(supported)
+    def set_contract_support(
+        self, supported: bool | None, version: str | None = None
+    ) -> None:
+        self._logic.set_contract_support(supported, version)
 
     def get_diagnostic_snapshot(self) -> dict[str, Any] | None:
         res = self._logic.store.load()
@@ -1003,6 +1134,113 @@ class AsyncRegistrationManager:
             )
         return await self.resume_registration(auto_exchange=False)
 
+    async def _auto_recover_credentials(
+        self,
+        state: RegistrationState,
+        request_id: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> None:
+        if state.auto_recovery_available is False:
+            raise RegistrationError(
+                "Automatic credential recovery is unavailable; manual recovery required",
+                code=state.auto_recovery_reason or "credentials_recovery_required",
+                status_code=409,
+                correlation_id=correlation_id,
+            )
+        if self._logic.contract_version == "1.0":
+            await _maybe_await(
+                self._logic.store.update(
+                    self._logic.record_auto_recovery_updater(
+                        state.app_id,
+                        available=False,
+                        reason="registration_recovery_1_1_unsupported",
+                        recovery_status="credentials_recovery_required",
+                        error_code="exchange_token_consumed",
+                    )
+                )
+            )
+            raise RegistrationError(
+                "Credentials were already issued; provide a recovery challenge to re-exchange",
+                code="credentials_recovery_required",
+                status_code=409,
+                correlation_id=correlation_id,
+            )
+        url = (
+            f"{self._logic.config.issuer}/api/v1/applications/register-requests"
+            "/intents/recovery/credentials"
+        )
+        body = self._logic.build_recovery_body(state)
+        try:
+            resp = await self._transport.request(
+                "POST",
+                url,
+                context="Registration credentials recovery",
+                json=body,
+                idempotent=False,
+            )
+            data = _parse_json(resp, context="Registration credentials recovery")
+        except RegistrationError as exc:
+            if exc.status_code == 404 and exc.code != "registration_operation_not_found":
+                await _maybe_await(
+                    self._logic.store.update(
+                        self._logic.record_auto_recovery_updater(
+                            state.app_id,
+                            available=False,
+                            reason="registration_recovery_1_1_unsupported",
+                            recovery_status="credentials_recovery_required",
+                            error_code=exc.code,
+                        )
+                    )
+                )
+                raise RegistrationError(
+                    "Credentials were already issued; provide a recovery challenge to re-exchange",
+                    code="credentials_recovery_required",
+                    status_code=409,
+                    correlation_id=exc.correlation_id,
+                ) from None
+            rec_status = (
+                "access_revoked"
+                if exc.code in {"access_revoked", "application_inactive"}
+                else "manual_recovery_required"
+            )
+            await _maybe_await(
+                self._logic.store.update(
+                    self._logic.record_auto_recovery_updater(
+                        state.app_id,
+                        available=False,
+                        reason=exc.code,
+                        recovery_status=rec_status,
+                        error_code=exc.code,
+                    )
+                )
+            )
+            raise
+        except AuthError as exc:
+            if exc.code == "recovery_limit_exceeded":
+                await _maybe_await(
+                    self._logic.store.update(
+                        self._logic.record_auto_recovery_updater(
+                            state.app_id,
+                            available=False,
+                            reason=exc.code,
+                            recovery_status="manual_recovery_required",
+                            error_code=exc.code,
+                        )
+                    )
+                )
+            else:
+                await _maybe_await(
+                    self._logic.store.update(
+                        self._logic.record_error_updater(
+                            state.app_id, exc.code, recovery_status="recovery_failed"
+                        )
+                    )
+                )
+            raise
+        exchanged = _extract_exchanged(data)
+        await self._credentials._logic.acommit_exchanged(request_id, exchanged)
+
     async def _complete_exchange(
         self,
         request_id: str,
@@ -1022,6 +1260,14 @@ class AsyncRegistrationManager:
             if exc.code == "exchange_token_consumed":
                 if recovery_challenge_id:
                     await self._credentials.recover_credentials(request_id, recovery_challenge_id)
+                    return
+                state = cast(
+                    RegistrationState | None, await _maybe_await(self._logic.store.load())
+                )
+                if state is not None and state.operation_id:
+                    await self._auto_recover_credentials(
+                        state, request_id, correlation_id=exc.correlation_id
+                    )
                     return
                 await _maybe_await(
                     self._logic.store.update(
@@ -1163,26 +1409,13 @@ class AsyncRegistrationManager:
             await self.poll_status(req_id)
             if recovery_challenge_id:
                 await self._credentials.recover_credentials(req_id, recovery_challenge_id)
-                reloaded_after: RegistrationState | None = await _maybe_await(
-                    self._logic.store.load()
-                )
-                if reloaded_after is not None:
-                    updated = reloaded_after
             else:
-                await _maybe_await(
-                    self._logic.store.update(
-                        self._logic.record_error_updater(
-                            updated.app_id,
-                            "exchange_token_consumed",
-                            recovery_status="credentials_recovery_required",
-                        )
-                    )
-                )
-                raise RegistrationError(
-                    "Credentials were already issued; provide a recovery challenge to re-exchange",
-                    code="credentials_recovery_required",
-                    status_code=409,
-                )
+                await self._auto_recover_credentials(updated, req_id)
+            reloaded_after: RegistrationState | None = await _maybe_await(
+                self._logic.store.load()
+            )
+            if reloaded_after is not None:
+                updated = reloaded_after
         return self._logic.status_from_state(updated)
 
     async def poll_status(self, request_id: str) -> ConnectionRequest:

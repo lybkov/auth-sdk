@@ -150,6 +150,8 @@ class RegistrationState:
     last_attempt_at: datetime | None = None
     last_error_code: str | None = None
     recovery_status: str | None = None
+    auto_recovery_available: bool | None = None
+    auto_recovery_reason: str | None = None
 
     def public_jwk(self) -> dict[str, Any]:
         if not self.instance_private_jwk:
@@ -191,6 +193,8 @@ class RegistrationState:
             ),
             "last_error_code": self.last_error_code,
             "recovery_status": self.recovery_status,
+            "auto_recovery_available": self.auto_recovery_available,
+            "auto_recovery_reason": self.auto_recovery_reason,
         }
 
     @classmethod
@@ -254,6 +258,14 @@ class RegistrationState:
             last_attempt_at=parse_datetime(data.get("last_attempt_at")),
             last_error_code=str(data["last_error_code"]) if data.get("last_error_code") else None,
             recovery_status=str(data["recovery_status"]) if data.get("recovery_status") else None,
+            auto_recovery_available=(
+                bool(data["auto_recovery_available"])
+                if isinstance(data.get("auto_recovery_available"), bool)
+                else None
+            ),
+            auto_recovery_reason=(
+                str(data["auto_recovery_reason"]) if data.get("auto_recovery_reason") else None
+            ),
         )
 
 
@@ -289,6 +301,8 @@ class RegistrationStatus:
     oauth_client_id: str | None = None
     requires_owner_confirmation: bool = False
     is_registered: bool = False
+    auto_recovery_available: bool | None = None
+    auto_recovery_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,6 +325,8 @@ class ConnectionRequest:
     last_attempt_at: datetime | None = None
     last_error_code: str | None = None
     recovery_status: str | None = None
+    auto_recovery_available: bool | None = None
+    auto_recovery_reason: str | None = None
     rejection_reason: str | None = None
     exchange_expires_at: datetime | None = None
 

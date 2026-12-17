@@ -171,7 +171,10 @@ class AuthClient:
         report = self.discovery.check_compatibility(
             raise_on_incompatible=raise_on_incompatible if check_compatibility else False
         )
-        self.registration.set_contract_support(report.registration_recovery_supported)
+        self.registration.set_contract_support(
+            report.registration_recovery_supported,
+            report.registration_recovery_version,
+        )
         if send_diagnostics and self._config.diagnostics_enabled and self._config.client_secret:
             self.diagnostics.send_report(fail_silently=True)
         if start_periodic_diagnostics and self._config.diagnostics_enabled:

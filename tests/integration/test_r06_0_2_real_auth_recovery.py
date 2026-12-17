@@ -1,4 +1,4 @@
-"""Real Auth 0.1.2 integration test for R06.0.2 Registration Recovery 1.0."""
+"""Real Auth 0.1.3 integration test for R06.0.3.1 Registration Recovery 1.1."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -16,7 +17,6 @@ from lybkov_auth import (
     AuthConfig,
     FileCredentialsStore,
     RegistrationError,
-    RegistrationPendingError,
 )
 
 REAL_AUTH_URL = os.getenv("LYBKOV_REAL_AUTH_URL", "")
@@ -25,13 +25,11 @@ ADMIN_COOKIE = os.getenv("LYBKOV_REAL_AUTH_ADMIN_COOKIE", "")
 
 pytestmark = pytest.mark.skipif(
     not REAL_AUTH_URL or not OWNER_COOKIE or not ADMIN_COOKIE,
-    reason="Controlled local Auth 0.1.2 server env vars required",
+    reason="Controlled local Auth 0.1.3 server env vars required",
 )
 
 
 def _csrf_headers(client: httpx.Client, base_url: str, session_cookie: str) -> dict[str, str]:
-    from urllib.parse import urlsplit
-
     parsed = urlsplit(base_url)
     cookie_name = "__Host-auth_session" if parsed.scheme == "https" else "auth_dev_session"
     client.cookies.clear()
@@ -43,12 +41,12 @@ def _csrf_headers(client: httpx.Client, base_url: str, session_cookie: str) -> d
     return {"X-CSRF-Token": csrf_val, "Origin": origin}
 
 
-def test_real_auth_012_registration_recovery_lifecycle() -> None:
-    app_slug = f"sdk-r0602-{uuid4().hex[:8]}"
+def test_real_auth_013_automatic_registration_recovery_e2e() -> None:
+    app_slug = f"sdk-r0631-{uuid4().hex[:8]}"
     config = AuthConfig(
         issuer=REAL_AUTH_URL,
         application_slug=app_slug,
-        application_name=f"SDK R06.0.2 {app_slug}",
+        application_name=f"SDK R06.3.1 {app_slug}",
         application_url=f"https://{app_slug}.lybkov.ru",
         redirect_uri=f"https://{app_slug}.lybkov.ru/callback",
         allow_private_network=True,
@@ -63,7 +61,7 @@ def test_real_auth_012_registration_recovery_lifecycle() -> None:
             try:
                 report = await client1.initialize()
                 assert report.registration_recovery_supported is True
-                assert report.registration_recovery_version == "1.0"
+                assert report.registration_recovery_version == "1.1"
                 intent = await client1.registration.prepare_connect_intent(
                     verification_method="admin_manual"
                 )
@@ -72,60 +70,105 @@ def test_real_auth_012_registration_recovery_lifecycle() -> None:
             finally:
                 await client1.aclose()
 
-            # Simulate restart before owner confirmation
+            # Owner confirms intent, admin approves (last time owner/admin session is used)
+            with httpx.Client(verify=False) as browser:
+                hdrs = _csrf_headers(browser, REAL_AUTH_URL, OWNER_COOKIE)
+                confirm = browser.post(
+                    f"{REAL_AUTH_URL}/api/v1/applications/register-requests/intents/{intent.intent_id}/confirm",
+                    headers=hdrs,
+                )
+                assert confirm.status_code == 200, confirm.text
+                req_id = confirm.json()["request_id"]
+
+            with httpx.Client(verify=False) as admin_http:
+                hdrs = _csrf_headers(admin_http, REAL_AUTH_URL, ADMIN_COOKIE)
+                approve = admin_http.post(
+                    f"{REAL_AUTH_URL}/api/v1/admin/app-requests/{req_id}/approve",
+                    headers=hdrs,
+                    json={},
+                )
+                assert approve.status_code == 200, approve.text
+                oauth_client_id = approve.json()["oauth_client_id"]
+
+            # Simulate exchange-credentials response loss & SDK crash/restart
+            client_lost = AsyncAuthClient(config, credentials_store=store)
+            try:
+                await client_lost.initialize()
+                body = client_lost.credentials._logic.build_exchange_body(
+                    store.load(),  # type: ignore[arg-type]
+                    req_id,
+                    oauth_client_id=oauth_client_id,
+                )
+                lost_resp = await client_lost._transport.request(
+                    "POST",
+                    f"{REAL_AUTH_URL}/api/v1/applications/register-requests/{req_id}/exchange-credentials",
+                    context="Lost exchange",
+                    json=body,
+                    idempotent=False,
+                )
+                assert lost_resp.status_code == 200
+                lost_secret = lost_resp.json()["client_secret"]
+            finally:
+                await client_lost.aclose()
+
+            # Restarted SDK automatically recovers credentials via /intents/recovery/credentials
             client2 = AsyncAuthClient(config, credentials_store=store)
             try:
-                resumed = await client2.registration.resume_registration()
-                assert resumed.status == "awaiting_confirmation"
-                assert resumed.intent_id == intent.intent_id
-
-                # Owner confirms intent in Auth
-                with httpx.Client(verify=False) as browser:
-                    hdrs = _csrf_headers(browser, REAL_AUTH_URL, OWNER_COOKIE)
-                    confirm = browser.post(
-                        f"{REAL_AUTH_URL}/api/v1/applications/register-requests/intents/{intent.intent_id}/confirm",
-                        headers=hdrs,
-                    )
-                    assert confirm.status_code == 200, confirm.text
-                    req_id = confirm.json()["request_id"]
-
-                # SDK recovers request_id without callback
-                with pytest.raises(RegistrationPendingError) as pending:
-                    await client2.registration.ensure_registered()
-                assert pending.value.code == "registration_pending"
-                st = store.load()
-                assert st is not None and st.request_id == req_id
-
-                # Admin approves request in Auth
-                with httpx.Client(verify=False) as admin_http:
-                    hdrs = _csrf_headers(admin_http, REAL_AUTH_URL, ADMIN_COOKIE)
-                    approve = admin_http.post(
-                        f"{REAL_AUTH_URL}/api/v1/admin/app-requests/{req_id}/approve",
-                        headers=hdrs,
-                        json={},
-                    )
-                    assert approve.status_code == 200, approve.text
-
-                # SDK exchanges credentials
+                await client2.initialize()
                 conn = await client2.registration.ensure_registered()
                 assert conn.request_id == req_id
                 assert client2.config.client_id is not None
                 assert client2.config.client_secret is not None
-                first_secret = client2.config.client_secret.get_secret_value()
+                recovered_secret = client2.config.client_secret.get_secret_value()
+                assert recovered_secret != lost_secret
 
-                # Simulate lost exchange response: clear local client_id/client_secret
+                # Simulate lost recovery/credentials response before using secret
                 def _drop_secret(s):  # type: ignore[no-untyped-def]
                     s.client_id = None
                     s.client_secret = None
                     return s
 
                 store.update(_drop_secret)
+                conn2 = await client2.registration.ensure_registered()
+                assert conn2.request_id == req_id
+                assert client2.config.client_secret is not None
+                final_secret = client2.config.client_secret.get_secret_value()
+                assert final_secret != recovered_secret
 
-                with pytest.raises(RegistrationError) as rec_err:
+                # Verify recovered credentials actually work on /oauth/introspect
+                with httpx.Client(verify=False) as auth_check:
+                    intro = auth_check.post(
+                        f"{REAL_AUTH_URL}/oauth/introspect",
+                        auth=(client2.config.client_id, final_secret),
+                        data={"token": "invalid"},
+                    )
+                    assert intro.status_code == 200
+                    assert intro.json()["active"] is False
+
+                # A03: Once credentials are used, auto_recovery_available becomes False
+                store.update(_drop_secret)
+                with pytest.raises(RegistrationError) as active_err:
                     await client2.registration.ensure_registered()
-                assert rec_err.value.code == "credentials_recovery_required"
-                assert first_secret
+                assert active_err.value.code == "credentials_recovery_required"
+                st_after = store.load()
+                assert st_after is not None and st_after.auto_recovery_available is False
             finally:
                 await client2.aclose()
+
+            # Verify restarting with valid credentials does not re-register
+            client3 = AsyncAuthClient(config, credentials_store=store)
+            try:
+                # Restore saved credentials for restart check
+                store.update(
+                    lambda s: (
+                        setattr(s, "client_id", client2.config.client_id)
+                        or setattr(s, "client_secret", client2.config.client_secret)
+                        or s
+                    )
+                )
+                conn3 = await client3.registration.ensure_registered()
+                assert conn3.request_id == req_id
+            finally:
+                await client3.aclose()
 
     asyncio.run(run())

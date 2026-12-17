@@ -137,6 +137,11 @@ class _DiagnosticsState:
             diagnostics_endpoint=self.config.diagnostics_enabled,
         )
         seq = sequence if sequence is not None else self.next_sequence()
+        reg_ver = (
+            str(reg_diag["registration_recovery_version"])
+            if reg_diag is not None and reg_diag.get("registration_recovery_version") is not None
+            else "1.1"
+        )
         return DiagnosticReport(
             contract_version="1.0",
             report_id=str(uuid4()),
@@ -145,9 +150,9 @@ class _DiagnosticsState:
             application_version=self.config.application_version,
             sdk=SdkInfo(name=SDK_NAME, version=SDK_VERSION),
             auth_api_version="v1",
-            integration_contract_version="1.5",
+            integration_contract_version="1.6",
             registration_contract_version="1.0",
-            registration_recovery_contract_version="1.0",
+            registration_recovery_contract_version=reg_ver,
             data_deletion_contract_version="1.0" if del_enabled else None,
             capabilities=caps,
             registration_diagnostics=reg_diag,

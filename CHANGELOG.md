@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1 (2026-12-17)
+
+- **Registration Recovery 1.1 (Integration Contract 1.6):** Integrated `POST /api/v1/applications/register-requests/intents/recovery/credentials` and `auto_recovery_available` from `/intents/recovery` for fully automatic server-to-server credential recovery after lost `exchange-credentials` or `recovery/credentials` responses without owner browser sessions or manual `recovery_challenge_id`.
+- **Diagnostics & State:** Added `auto_recovery_available` and `auto_recovery_reason` to `RegistrationState`, `RegistrationStatus`, and `DiagnosticReport.registration_diagnostics`; updated `integration_contract_version="1.6"` and `registration_recovery_contract_version="1.1"`.
+- **Backwards Compatibility:** Preserved Auth `1.4`, `1.5` (Recovery `1.0`), and manual `recovery_challenge_id` fallback.
+
 ## 0.5.0 (2026-12-17)
 
 - **Registration Recovery 1.0 (Integration Contract 1.5):** Added durable `operation_id`, `intent_id`, `authorize_url`, `request_hash`, `expires_at`, `verification_method`, `return_to`, `state_hash`, `last_attempt_at`, `last_error_code`, and `recovery_status` to `RegistrationState` (with seamless migration from SDK 0.4.0).

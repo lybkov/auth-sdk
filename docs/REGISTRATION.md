@@ -13,5 +13,5 @@
 4. **Ожидание и получение credentials:**
    - `poll_status(request_id)` или `wait_for_approval(request_id=..., timeout=...)` (при `request_id=None` ожидает через `resume_registration()`).
    - При `rejected` / `cancelled` / `expired` выбрасывается `RegistrationError` без повторной отправки заявки.
-   - При повторном запуске `ensure_registered(recovery_challenge_id=...)` использует сохранённые локальные credentials или безопасно восстанавливает потерянный ответ `exchange-credentials`.
+   - При повторном запуске `ensure_registered()` использует сохранённые локальные credentials, а при потере ответа `exchange-credentials` на Auth `1.6` (`Registration Recovery 1.1`) автоматически восстанавливает их через `POST /intents/recovery/credentials` без участия владельца (или по `recovery_challenge_id` при ручном сценарии).
    - Для защиты от дублирования заявок при конкурентном запуске передавайте `DistributedLock` (`RedisDistributedLock`).
