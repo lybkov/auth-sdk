@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import secrets
 import time
 from contextlib import suppress
@@ -13,6 +14,7 @@ from ..config import AuthConfig
 from ..exceptions import (
     AuthenticationError,
     AuthUnavailableError,
+    ClientConfigurationError,
     CSRFError,
     OAuthFlowError,
     RateLimitError,
@@ -37,6 +39,7 @@ from .recovery import (
 )
 
 ACCESS_REFRESH_SKEW_SECONDS = 5.0
+_log = logging.getLogger("lybkov_auth.sessions")
 
 
 def _new_id() -> str:
@@ -187,14 +190,21 @@ class SessionManager:
             )
         session = _build_session(self.config, tokens, resolved_user)
         self._store.create(session)
+        _log.info(
+            "session.created subject=%s expires_at=%s",
+            resolved_user.subject,
+            session.expires_at.isoformat(),
+        )
         return session
 
     def get_session(self, session_id: str) -> LocalSession:
         session = self._store.get(session_id)
         if session is None:
+            _log.info("session.not_found")
             raise SessionNotFoundError("Session not found")
         if session.is_expired():
             self._store.delete(session_id)
+            _log.info("session.deleted reason=expired subject=%s", session.user.subject)
             raise SessionExpiredError("Session expired")
         return session
 
@@ -218,11 +228,23 @@ class SessionManager:
         if operation_id is None:
             try:
                 return self._oauth.refresh_tokens(current.tokens.refresh_token)
+            except ClientConfigurationError:
+                _log.error(
+                    "session.refresh_failed reason=invalid_client subject=%s", current.user.subject
+                )
+                self._store.abandon_rotation(current.id, owner=owner)
+                raise
             except OAuthFlowError:
+                _log.warning(
+                    "session.deleted reason=oauth_flow_error subject=%s", current.user.subject
+                )
                 self._store.abandon_rotation(current.id, owner=owner)
                 self._store.delete(current.id)
                 raise SessionExpiredError("Refresh token rejected or revoked") from None
             except (AuthUnavailableError, RateLimitError):
+                _log.warning(
+                    "session.refresh_failed reason=unavailable subject=%s", current.user.subject
+                )
                 self._store.abandon_rotation(current.id, owner=owner)
                 raise
 
@@ -239,12 +261,25 @@ class SessionManager:
                     idempotency_key=operation_id,
                     recovery_proof=proof_jwt,
                 )
+            except ClientConfigurationError:
+                _log.error(
+                    "session.refresh_failed reason=invalid_client subject=%s", current.user.subject
+                )
+                self._store.abandon_rotation(current.id, owner=owner)
+                raise
             except OAuthFlowError:
+                _log.warning(
+                    "session.deleted reason=oauth_flow_error subject=%s", current.user.subject
+                )
                 self._store.abandon_rotation(current.id, owner=owner)
                 self._store.delete(current.id)
                 raise SessionExpiredError("Refresh token rejected or revoked") from None
             except (AuthUnavailableError, RateLimitError) as exc:
                 if attempt + 1 >= max_attempts:
+                    _log.warning(
+                        "session.refresh_failed reason=recovery_exhausted subject=%s",
+                        current.user.subject,
+                    )
                     # Keep RotationRecord (with operation_id) for recovery on restart.
                     raise
                 time.sleep(retry_delay_seconds(self.config, attempt, exc))
@@ -341,12 +376,21 @@ class SessionManager:
                     required_roles=required_roles,
                 )
             except AuthenticationError:
+                _log.warning(
+                    "session.deleted reason=post_refresh_401 subject=%s", session.user.subject
+                )
                 self._store.delete(session.id)
                 raise
 
         assert decision.user is not None
         updated = _with_user(session, decision.user)
         self._store.replace(updated, expected_version=session.version)
+        if refreshed:
+            _log.info(
+                "session.refreshed subject=%s token_generation=%s",
+                updated.user.subject,
+                updated.token_generation,
+            )
         return updated, decision
 
     def logout_local(self, session_id: str) -> None:
@@ -358,6 +402,7 @@ class SessionManager:
                         session.tokens.refresh_token, token_type_hint="refresh_token"
                     )
             self._store.delete(session_id)
+            _log.info("session.deleted reason=logout_local subject=%s", session.user.subject)
 
     def logout_global(
         self,
@@ -370,6 +415,7 @@ class SessionManager:
         id_token_hint = session.tokens.id_token if session is not None else None
         if session is not None:
             self._store.delete(session_id)
+            _log.info("session.deleted reason=logout_global subject=%s", session.user.subject)
         return self._oauth.build_logout_url(
             id_token_hint=id_token_hint,
             post_logout_redirect_uri=post_logout_redirect_uri,
@@ -377,7 +423,9 @@ class SessionManager:
         )
 
     def revoke_matching(self, subject: str | None, sid: str | None) -> int:
-        return self._store.revoke_matching(subject, sid)
+        count = self._store.revoke_matching(subject, sid)
+        _log.info("session.deleted reason=revoke_matching count=%s", count)
+        return count
 
 
 class AsyncSessionManager:
@@ -414,14 +462,21 @@ class AsyncSessionManager:
             )
         session = _build_session(self.config, tokens, resolved_user)
         await self._store.create(session)
+        _log.info(
+            "session.created subject=%s expires_at=%s",
+            resolved_user.subject,
+            session.expires_at.isoformat(),
+        )
         return session
 
     async def get_session(self, session_id: str) -> LocalSession:
         session = await self._store.get(session_id)
         if session is None:
+            _log.info("session.not_found")
             raise SessionNotFoundError("Session not found")
         if session.is_expired():
             await self._store.delete(session_id)
+            _log.info("session.deleted reason=expired subject=%s", session.user.subject)
             raise SessionExpiredError("Session expired")
         return session
 
@@ -450,11 +505,23 @@ class AsyncSessionManager:
         if operation_id is None:
             try:
                 return await self._oauth.refresh_tokens(current.tokens.refresh_token)
+            except ClientConfigurationError:
+                _log.error(
+                    "session.refresh_failed reason=invalid_client subject=%s", current.user.subject
+                )
+                await self._store.abandon_rotation(current.id, owner=owner)
+                raise
             except OAuthFlowError:
+                _log.warning(
+                    "session.deleted reason=oauth_flow_error subject=%s", current.user.subject
+                )
                 await self._store.abandon_rotation(current.id, owner=owner)
                 await self._store.delete(current.id)
                 raise SessionExpiredError("Refresh token rejected or revoked") from None
             except (AuthUnavailableError, RateLimitError):
+                _log.warning(
+                    "session.refresh_failed reason=unavailable subject=%s", current.user.subject
+                )
                 await self._store.abandon_rotation(current.id, owner=owner)
                 raise
 
@@ -471,12 +538,25 @@ class AsyncSessionManager:
                     idempotency_key=operation_id,
                     recovery_proof=proof_jwt,
                 )
+            except ClientConfigurationError:
+                _log.error(
+                    "session.refresh_failed reason=invalid_client subject=%s", current.user.subject
+                )
+                await self._store.abandon_rotation(current.id, owner=owner)
+                raise
             except OAuthFlowError:
+                _log.warning(
+                    "session.deleted reason=oauth_flow_error subject=%s", current.user.subject
+                )
                 await self._store.abandon_rotation(current.id, owner=owner)
                 await self._store.delete(current.id)
                 raise SessionExpiredError("Refresh token rejected or revoked") from None
             except (AuthUnavailableError, RateLimitError) as exc:
                 if attempt + 1 >= max_attempts:
+                    _log.warning(
+                        "session.refresh_failed reason=recovery_exhausted subject=%s",
+                        current.user.subject,
+                    )
                     raise
                 await asyncio.sleep(retry_delay_seconds(self.config, attempt, exc))
         raise AuthUnavailableError("Refresh recovery exhausted retries")
@@ -571,12 +651,21 @@ class AsyncSessionManager:
                     required_roles=required_roles,
                 )
             except AuthenticationError:
+                _log.warning(
+                    "session.deleted reason=post_refresh_401 subject=%s", session.user.subject
+                )
                 await self._store.delete(session.id)
                 raise
 
         assert decision.user is not None
         updated = _with_user(session, decision.user)
         await self._store.replace(updated, expected_version=session.version)
+        if refreshed:
+            _log.info(
+                "session.refreshed subject=%s token_generation=%s",
+                updated.user.subject,
+                updated.token_generation,
+            )
         return updated, decision
 
     async def logout_local(self, session_id: str) -> None:
@@ -588,6 +677,7 @@ class AsyncSessionManager:
                         session.tokens.refresh_token, token_type_hint="refresh_token"
                     )
             await self._store.delete(session_id)
+            _log.info("session.deleted reason=logout_local subject=%s", session.user.subject)
 
     async def logout_global(
         self,
@@ -600,6 +690,7 @@ class AsyncSessionManager:
         id_token_hint = session.tokens.id_token if session is not None else None
         if session is not None:
             await self._store.delete(session_id)
+            _log.info("session.deleted reason=logout_global subject=%s", session.user.subject)
         return await self._oauth.build_logout_url(
             id_token_hint=id_token_hint,
             post_logout_redirect_uri=post_logout_redirect_uri,
@@ -607,4 +698,6 @@ class AsyncSessionManager:
         )
 
     async def revoke_matching(self, subject: str | None, sid: str | None) -> int:
-        return await self._store.revoke_matching(subject, sid)
+        count = await self._store.revoke_matching(subject, sid)
+        _log.info("session.deleted reason=revoke_matching count=%s", count)
+        return count

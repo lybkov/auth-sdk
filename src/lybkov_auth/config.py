@@ -119,8 +119,8 @@ class AuthConfig:
     state_ttl_seconds: int = 300
     logout_token_max_age_seconds: int = 300
     local_session_ttl_seconds: int = 3600
-    refresh_lock_ttl_seconds: float = 10.0
-    refresh_lock_wait_seconds: float = 5.0
+    refresh_lock_ttl_seconds: float = 30.0
+    refresh_lock_wait_seconds: float = 20.0
     refresh_lock_poll_seconds: float = 0.05
     refresh_recovery_enabled: bool = True
     refresh_recovery_max_attempts: int = 3

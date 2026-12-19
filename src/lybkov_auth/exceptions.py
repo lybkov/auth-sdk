@@ -65,6 +65,13 @@ class ConfigurationError(AuthError):
     code = "configuration_error"
 
 
+class ClientConfigurationError(ConfigurationError):
+    """OAuth client credentials or configuration rejected by Auth (e.g. invalid_client)."""
+
+    code = "invalid_client"
+    status_code = 503
+
+
 class RegistrationError(AuthError):
     """Application auto-registration or connect-intent failure."""
 

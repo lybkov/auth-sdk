@@ -17,6 +17,7 @@ from ..config import AuthConfig
 from ..discovery import AsyncDiscoveryService, DiscoveryService
 from ..exceptions import (
     AuthUnavailableError,
+    ClientConfigurationError,
     ConfigurationError,
     OAuthFlowError,
     PermissionDeniedError,
@@ -180,6 +181,13 @@ def _oauth_error(response: httpx.Response) -> OAuthFlowError:
         raise AuthUnavailableError(
             "Token endpoint unavailable",
             code=code or "unavailable",
+            correlation_id=corr_id,
+        )
+    if code in {"invalid_client", "unauthorized_client"}:
+        raise ClientConfigurationError(
+            "OAuth client configuration rejected",
+            code=code,
+            status_code=503,
             correlation_id=corr_id,
         )
     return OAuthFlowError(
