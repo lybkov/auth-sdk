@@ -12,8 +12,10 @@ from django.views.decorators.http import require_GET, require_POST
 from ...exceptions import AuthenticationError, AuthError
 from ...models.session import CookieSpec
 from .._bff import (
+    browser_authorization,
     error_payload,
     error_to_http_status,
+    require_browser_authorization,
     safe_registration_status,
     user_profile_dict,
     validate_prompt,
@@ -53,11 +55,15 @@ def login_view(request: Any) -> HttpResponse:
     auth = get_django_auth()
     safe_return_to = validate_return_url(request.GET.get("return_to"), auth.config)
     safe_prompt = validate_prompt(request.GET.get("prompt"))
+    state, browser_cookie = browser_authorization(auth.config)
     url, _pending = auth.oauth.create_authorization_url(
+        state=state,
         prompt=safe_prompt,
         return_to=safe_return_to,
     )
-    return HttpResponseRedirect(url)
+    response = HttpResponseRedirect(url)
+    _apply_cookie(response, browser_cookie)
+    return response
 
 
 @require_GET
@@ -67,12 +73,14 @@ def callback_view(request: Any) -> HttpResponse:
     state = request.GET.get("state", "")
     iss = request.GET.get("iss")
     try:
+        cookie_name = require_browser_authorization(auth.config, state, request.COOKIES)
         result = auth.oauth.exchange_code(code, state=state, iss=iss)
         session = auth.sessions.create_session(result.tokens, result.user)
     except AuthError as exc:
         return JsonResponse(error_payload(exc), status=error_to_http_status(exc))
     target = validate_return_url(request.GET.get("return_to") or result.return_to, auth.config)
     resp = HttpResponseRedirect(target)
+    resp.delete_cookie(cookie_name, path="/", samesite="Lax")
     sess_cookie, csrf_cookie = auth.sessions.cookies(session)
     _apply_cookie(resp, sess_cookie)
     _apply_cookie(resp, csrf_cookie)

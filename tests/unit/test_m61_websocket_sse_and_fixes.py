@@ -318,9 +318,7 @@ def test_pre01_and_pre03_django_orm_rotation_and_consume() -> None:
         version=sess.version + 1,
     )
     assert (
-        store.complete_rotation(
-            "s-dj-rot-1", owner="w2", old_refresh_digest=d1, updated=updated
-        )
+        store.complete_rotation("s-dj-rot-1", owner="w2", old_refresh_digest=d1, updated=updated)
         is True
     )
     assert Path("data/creds.json.lock").exists() is False
@@ -334,7 +332,6 @@ def test_pre06_no_untracked_lock_artifacts(tmp_path) -> None:
 
     assert not Path("data/creds.json.lock").exists()
     cred_path = tmp_path / "creds.json"
-    fs = FileCredentialsStore(cred_path)
+    fs = FileCredentialsStore(cred_path, encryption_key=b"f" * 32)
     fs.save(RegistrationState(app_id="a1", client_id="c1"))
     assert cred_path.exists()
-

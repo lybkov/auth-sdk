@@ -177,7 +177,9 @@ class SQLiteStorage:
                 ("attempts", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in cols:
-                    conn.execute(f"ALTER TABLE lybkov_auth_rotations ADD COLUMN {col_name} {col_ddl}")
+                    conn.execute(
+                        f"ALTER TABLE lybkov_auth_rotations ADD COLUMN {col_name} {col_ddl}"
+                    )
             conn.execute(
                 "INSERT OR IGNORE INTO lybkov_auth_schema (id, version) VALUES (1, ?)",
                 (SCHEMA_VERSION,),
@@ -591,7 +593,10 @@ class SQLiteStorage:
                         self.namespace,
                         request.state,
                         request.expires_at.timestamp(),
-                        json.dumps(request.to_dict()),
+                        self._cipher.encrypt_text(
+                            json.dumps(request.to_dict()),
+                            aad=f"pending:{self.namespace}:{request.state}",
+                        ),
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -610,7 +615,11 @@ class SQLiteStorage:
             )
             if row is None or float(row["expires_at"]) <= now_ts:
                 return None
-            return AuthorizationRequest.from_dict(json.loads(str(row["payload"])))
+            raw = self._cipher.decrypt_text(
+                str(row["payload"]), aad=f"pending:{self.namespace}:{state}"
+            )
+            request = AuthorizationRequest.from_dict(json.loads(raw))
+            return None if request.is_expired() else request
 
     # --- BackChannelOperationStore ---
     def begin(self, jti: str, expires_at: datetime) -> str:

@@ -47,7 +47,11 @@ def _resolve_credentials_store(
     if credentials_store is not None:
         return credentials_store
     if config.credentials_store is not None:
-        return FileCredentialsStore(Path(config.credentials_store))
+        return FileCredentialsStore(
+            Path(config.credentials_store),
+            encryption_key=config.storage_encryption_key,
+            namespace=f"{config.issuer}|{config.application_slug or config.client_id or ''}",
+        )
     return InMemoryCredentialsStore()
 
 

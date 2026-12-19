@@ -21,10 +21,15 @@ from .exceptions import (
 from .models.registration import CompatibilityReport
 from .tokens.jwt import decode_jwt_header, extract_jwks_keys, verify_jwt_with_jwks
 from .transport import AsyncTransport, SyncTransport, extract_correlation_id, validate_outbound_url
+from .transport.ssrf import require_issuer_origin
 
 SUPPORTED_API_VERSION = "v1"
 SUPPORTED_INTEGRATION_CONTRACT_MAJOR = 1
 SUPPORTED_INTEGRATION_CONTRACT_MINOR = 4
+MINIMUM_INTEGRATION_CONTRACT_VERSION = (
+    f"{SUPPORTED_INTEGRATION_CONTRACT_MAJOR}.{SUPPORTED_INTEGRATION_CONTRACT_MINOR}"
+)
+IMPLEMENTED_INTEGRATION_CONTRACT_VERSION = "1.6"
 
 
 def validate_discovery(payload: Mapping[str, Any], config: AuthConfig) -> dict[str, Any]:
@@ -35,6 +40,8 @@ def validate_discovery(payload: Mapping[str, Any], config: AuthConfig) -> dict[s
         value = payload.get(name)
         if not isinstance(value, str) or not value:
             raise ResponseValidationError(f"Discovery missing {name}")
+        if name != "jwks_uri":
+            require_issuer_origin(value, config.issuer)
         validate_outbound_url(
             value,
             issuer=config.issuer,
@@ -51,6 +58,7 @@ def validate_discovery(payload: Mapping[str, Any], config: AuthConfig) -> dict[s
         if value is not None:
             if not isinstance(value, str) or not value:
                 raise ResponseValidationError(f"Discovery invalid {opt}")
+            require_issuer_origin(value, config.issuer)
             validate_outbound_url(
                 value,
                 issuer=config.issuer,

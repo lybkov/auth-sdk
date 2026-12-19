@@ -111,8 +111,8 @@ def test_real_redis_stores_and_migration_t47_t49_t60() -> None:
         )
         assert mig.migrated_sessions >= 1
         assert store.get(legacy_id) is not None
-        # Source preserved
-        assert legacy_store.get(legacy_id) is not None
+        # The migration atomically moves the record into the target namespace.
+        assert legacy_store.get(legacy_id) is None
         legacy_store.close()
     finally:
         store.close()

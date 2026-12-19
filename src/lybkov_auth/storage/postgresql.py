@@ -557,7 +557,10 @@ class PostgreSQLStorage:
                         self.namespace,
                         request.state,
                         request.expires_at,
-                        json.dumps(request.to_dict()),
+                        self._cipher.encrypt_text(
+                            json.dumps(request.to_dict()),
+                            aad=f"pending:{self.namespace}:{request.state}",
+                        ),
                     ),
                 )
             except psycopg.errors.UniqueViolation:
@@ -572,7 +575,9 @@ class PostgreSQLStorage:
             ).fetchone()
             if row is None or row[1] <= now:
                 return None
-            return AuthorizationRequest.from_dict(json.loads(str(row[0])))
+            raw = self._cipher.decrypt_text(str(row[0]), aad=f"pending:{self.namespace}:{state}")
+            request = AuthorizationRequest.from_dict(json.loads(raw))
+            return None if request.is_expired() else request
 
     # --- BackChannelOperationStore ---
     def begin(self, jti: str, expires_at: datetime) -> str:
@@ -1054,7 +1059,10 @@ class AsyncPostgreSQLStorage:
                         self.namespace,
                         request.state,
                         request.expires_at,
-                        json.dumps(request.to_dict()),
+                        self._cipher.encrypt_text(
+                            json.dumps(request.to_dict()),
+                            aad=f"pending:{self.namespace}:{request.state}",
+                        ),
                     ),
                 )
             except psycopg.errors.UniqueViolation:
@@ -1070,7 +1078,9 @@ class AsyncPostgreSQLStorage:
             row = await cur.fetchone()
             if row is None or row[1] <= now:
                 return None
-            return AuthorizationRequest.from_dict(json.loads(str(row[0])))
+            raw = self._cipher.decrypt_text(str(row[0]), aad=f"pending:{self.namespace}:{state}")
+            request = AuthorizationRequest.from_dict(json.loads(raw))
+            return None if request.is_expired() else request
 
     async def begin(self, jti: str, expires_at: datetime) -> str:
         now = utcnow()

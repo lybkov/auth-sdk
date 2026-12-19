@@ -18,7 +18,7 @@ from ..exceptions import ConfigurationError, StateConflictError, StateError, Sto
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import LocalSession
-from .crypto import StorageCipher
+from .crypto import StorageCipher, require_storage_key
 from .interfaces import (
     RotationClaim,
     RotationRecord,
@@ -59,8 +59,16 @@ def _fsync_dir(directory: Path) -> None:
 class FileCredentialsStore:
     """Atomic, symlink-safe, flock-protected file store for registration & credentials."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        encryption_key: SecretValue | bytes | None = None,
+        namespace: str = "default",
+    ) -> None:
         self.path = Path(path)
+        self._cipher = StorageCipher(require_storage_key(encryption_key))
+        self._aad = json.dumps(["file-credentials", namespace, str(self.path.absolute())])
         self._lock_path = Path(f"{self.path}.lock")
         self._thread_lock = _process_lock_for(self.path)
 
@@ -94,7 +102,7 @@ class FileCredentialsStore:
         finally:
             self._thread_lock.release()
 
-    def _read_unlocked(self) -> RegistrationState | None:
+    def _read_unlocked(self, *, migration: bool = False) -> RegistrationState | None:
         self._reject_symlink(self.path)
         if not self.path.exists():
             return None
@@ -110,6 +118,8 @@ class FileCredentialsStore:
                 text = handle.read()
         except (OSError, UnicodeDecodeError):
             raise StorageError("invalid credentials state file") from None
+        if not migration or text.startswith("enc:"):
+            text = self._cipher.decrypt_text(text, aad=self._aad)
         try:
             raw = json.loads(text)
         except ValueError:
@@ -118,8 +128,8 @@ class FileCredentialsStore:
             raise StorageError("invalid credentials state file")
         try:
             return RegistrationState.from_storage_dict(raw)
-        except ConfigurationError as exc:
-            raise StorageError(str(exc)) from exc
+        except ConfigurationError:
+            raise StorageError("invalid credentials state file") from None
 
     def _write_unlocked(self, state: RegistrationState) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +143,8 @@ class FileCredentialsStore:
         try:
             os.chmod(tmp_path, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(state.to_storage_dict(), handle, sort_keys=True)
+                text = json.dumps(state.to_storage_dict(), sort_keys=True)
+                handle.write(self._cipher.encrypt_text(text, aad=self._aad))
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(tmp_path, 0o600)
@@ -181,11 +192,13 @@ class FileSessionStore:
         path: str | Path,
         *,
         encryption_key: SecretValue | bytes | None = None,
+        namespace: str = "default",
     ) -> None:
         self.path = Path(path)
         if not self.path.name:
             raise ConfigurationError("session store path must point to a file")
-        self._cipher = StorageCipher(encryption_key) if encryption_key is not None else None
+        self._cipher = StorageCipher(require_storage_key(encryption_key))
+        self._aad = json.dumps(["file-sessions", namespace, str(self.path.absolute())])
         self._lock_path = self.path.with_name(f"{self.path.name}.lock")
 
     def _validate_target(self, target: Path) -> None:
@@ -213,16 +226,51 @@ class FileSessionStore:
     def _read_db(self) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         if not self.path.exists():
             return {}, {}
-        raw = self.path.read_text(encoding="utf-8")
-        if not raw.strip():
-            return {}, {}
+        encrypted = self.path.read_text(encoding="utf-8")
+        return self._parse_db(self._cipher.decrypt_text(encrypted, aad=self._aad))
+
+    @staticmethod
+    def _parse_db(raw: str) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise StorageError("Corrupted session store file") from exc
+        except (ValueError, UnicodeError):
+            raise StorageError("Corrupted session store file") from None
         if not isinstance(data, dict):
             raise StorageError("Corrupted session store file")
-        return dict(data.get("sessions") or {}), dict(data.get("rotations") or {})
+        sessions, rotations = data.get("sessions"), data.get("rotations", {})
+        if not isinstance(sessions, dict) or not isinstance(rotations, dict):
+            raise StorageError("Corrupted session store file")
+        if any(not isinstance(value, dict) for value in sessions.values()):
+            raise StorageError("Corrupted session store file")
+        if any(not isinstance(value, dict) for value in rotations.values()):
+            raise StorageError("Corrupted session store file")
+        return sessions, rotations
+
+    def migrate_legacy(self, *, legacy_encryption_key: SecretValue | bytes | None = None) -> bool:
+        """Explicitly convert an old file while retaining sessions and rotation records."""
+        with self._locked():
+            if not self.path.exists():
+                return False
+            text = self.path.read_text(encoding="utf-8")
+            if text.startswith("enc:"):
+                self._cipher.decrypt_text(text, aad=self._aad)
+                return False
+            sessions, rotations = self._parse_db(text)
+            legacy_cipher = StorageCipher(legacy_encryption_key)
+            for session_id, payload in sessions.items():
+                if "enc" in payload:
+                    decoded = legacy_cipher.decrypt_text(str(payload["enc"]), aad=session_id)
+                    try:
+                        payload = json.loads(decoded)
+                    except ValueError:
+                        raise StorageError("Corrupted legacy session record") from None
+                    if not isinstance(payload, dict):
+                        raise StorageError("Corrupted legacy session record")
+                    sessions[session_id] = payload
+                if self._decode_session(session_id, payload).id != session_id:
+                    raise StorageError("Legacy session identity mismatch")
+            self._write_db(sessions, rotations)
+            return True
 
     def _write_db(
         self,
@@ -240,7 +288,7 @@ class FileSessionStore:
         try:
             os.chmod(tmp_name, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
+                handle.write(self._cipher.encrypt_text(payload, aad=self._aad))
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_name, self.path)
@@ -250,26 +298,21 @@ class FileSessionStore:
                 os.unlink(tmp_name)
             raise
 
-    def _encode_session(self, session: LocalSession) -> dict[str, Any]:
-        if self._cipher is not None:
-            raw_json = json.dumps(session.to_dict(), separators=(",", ":"))
-            return {"enc": self._cipher.encrypt_text(raw_json, aad=session.id)}
-        return session.to_dict()
-
     def _decode_session(self, session_id: str, payload: Mapping[str, Any]) -> LocalSession:
-        if "enc" in payload:
-            if self._cipher is None:
-                raise StorageError("Encrypted session store requires encryption_key")
-            raw = json.loads(self._cipher.decrypt_text(str(payload["enc"]), aad=session_id))
-            return LocalSession.from_dict(raw)
-        return LocalSession.from_dict(payload)
+        try:
+            session = LocalSession.from_dict(payload)
+        except (KeyError, TypeError, ValueError):
+            raise StorageError("Corrupted session record") from None
+        if session.id != session_id:
+            raise StorageError("Session record identity mismatch")
+        return session
 
     def create(self, session: LocalSession) -> None:
         with self._locked():
             sessions, rotations = self._read_db()
             if session.id in sessions:
                 raise StateError("session id collision")
-            sessions[session.id] = self._encode_session(session)
+            sessions[session.id] = session.to_dict()
             self._write_db(sessions, rotations)
 
     def get(self, session_id: str) -> LocalSession | None:
@@ -295,7 +338,7 @@ class FileSessionStore:
             current = self._decode_session(session.id, raw)
             if current.version != expected_version:
                 return False
-            sessions[session.id] = self._encode_session(session)
+            sessions[session.id] = session.to_dict()
             self._write_db(sessions, rotations)
             return True
 
@@ -384,9 +427,7 @@ class FileSessionStore:
                 if existing_rec.completed and existing_rec.old_refresh_digest == old_refresh_digest:
                     return RotationClaim(status="completed", session=current, record=existing_rec)
                 if not existing_rec.completed and existing_rec.lease_expires_at > now:
-                    return RotationClaim(
-                        status="in_progress", session=current, record=existing_rec
-                    )
+                    return RotationClaim(status="in_progress", session=current, record=existing_rec)
             lease_exp = now + timedelta(seconds=lease_ttl_seconds)
             rec = resolve_rotation_operation(
                 existing_rec,
@@ -446,7 +487,7 @@ class FileSessionStore:
             )
             if cur_digest != old_refresh_digest:
                 return False
-            sessions[session_id] = self._encode_session(updated)
+            sessions[session_id] = updated.to_dict()
             raw_rot["completed"] = True
             raw_rot["completed_version"] = updated.version
             raw_rot["operation_status"] = "completed"

@@ -75,6 +75,8 @@ def test_exception_redaction_and_no_body_leak_t61() -> None:
     cleaned = redact_secrets(raw)
     assert "eyJhbGciOi" not in cleaned
     assert "topsecret123" not in cleaned
+    assert "synthetic_pat" not in redact_secrets("apat_v1_synthetic_pat")
+    assert "synthetic-verifier" not in redact_secrets('{"code_verifier":"synthetic-verifier"}')
 
     err = AuthError(raw, code="test_err", correlation_id="req-99")
     assert "topsecret123" not in str(err)

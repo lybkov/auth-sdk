@@ -21,9 +21,9 @@ from ..models.session import LocalSession
 from ._redis_client import SyncRedisClient
 from .file import FileCredentialsStore
 from .redis import (
-    _RedisKeyspace,
     _decrypt_session,
     _encrypt_session,
+    _RedisKeyspace,
     _ttl_ms,
     derive_aead,
     derive_namespace,
@@ -206,46 +206,43 @@ def migrate_credentials_file(
     source_path: str | Path,
     target_path: str | Path,
     *,
+    encryption_key: SecretValue | bytes,
+    namespace: str = "default",
+    source_encryption_key: SecretValue | bytes | None = None,
+    source_namespace: str = "default",
     overwrite: bool = False,
 ) -> CredentialsMigrationResult:
-    """Atomically and idempotently migrate auth-sdk FileRegistrationStore to FileCredentialsStore.
-
-    Never deletes ``source_path``. Verifies the written ``target_path`` before returning.
-    """
+    """Copy legacy credentials into encrypted storage, preserving the source."""
     src = Path(source_path)
     dst = Path(target_path)
-    src_store = FileCredentialsStore(src)
-    state = src_store.load()
+    if src.resolve() == dst.resolve():
+        raise StorageError("Credentials migration requires a separate target file")
+    src_store = FileCredentialsStore(
+        src, encryption_key=source_encryption_key or encryption_key, namespace=source_namespace
+    )
+    dst_store = FileCredentialsStore(dst, encryption_key=encryption_key, namespace=namespace)
+    with src_store._locked():
+        state = src_store._read_unlocked(migration=source_encryption_key is None)
     if state is None:
-        return CredentialsMigrationResult(
-            status="empty",
-            source_path=src,
-            target_path=dst,
-        )
+        return CredentialsMigrationResult(status="empty", source_path=src, target_path=dst)
 
-    dst_store = FileCredentialsStore(dst)
-    existing = dst_store.load()
-    if (
-        existing is not None
-        and not overwrite
-        and existing.app_id == state.app_id
-        and existing.client_id == state.client_id
-    ):
-        return CredentialsMigrationResult(
-            status="already_migrated",
-            source_path=src,
-            target_path=dst,
-            app_id=existing.app_id,
-            client_id=existing.client_id,
-        )
-
-    dst_store.save(state)
-    verified = dst_store.load()
-    if verified is None or verified.app_id != state.app_id or verified.client_id != state.client_id:
-        raise StorageError("migrated credentials verification failed")
+    with dst_store._locked():
+        existing = dst_store._read_unlocked()
+        if existing is not None and not overwrite:
+            if existing.app_id != state.app_id or existing.client_id != state.client_id:
+                raise StorageError("Credentials migration target belongs to another application")
+            status = "already_migrated"
+            verified = existing
+        else:
+            dst_store._write_unlocked(state)
+            written = dst_store._read_unlocked()
+            if written is None or written.to_storage_dict() != state.to_storage_dict():
+                raise StorageError("migrated credentials verification failed")
+            verified = written
+            status = "migrated"
 
     return CredentialsMigrationResult(
-        status="migrated",
+        status=status,
         source_path=src,
         target_path=dst,
         app_id=verified.app_id,

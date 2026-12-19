@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import re
+import secrets
+from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,11 +19,46 @@ from ..exceptions import (
     PermissionDeniedError,
     RegistrationError,
     RegistrationPendingError,
+    StateError,
 )
 from ..models.registration import normalize_origin
+from ..models.session import CookieSpec
 from ..models.user import UserContext
 
 _ALLOWED_PROMPTS = frozenset({"none", "login", "consent", "select_account"})
+
+
+def _oauth_cookie_name(config: AuthConfig, state: str) -> str:
+    prefix = "__Host-" if config.cookie_secure else ""
+    return f"{prefix}{config.cookie_name}-oauth-{state}"
+
+
+def browser_authorization(config: AuthConfig) -> tuple[str, CookieSpec]:
+    verifier = secrets.token_urlsafe(32)
+    state = hashlib.sha256(verifier.encode("ascii")).hexdigest()
+    return state, CookieSpec(
+        name=_oauth_cookie_name(config, state),
+        value=verifier,
+        max_age=config.state_ttl_seconds,
+        path="/",
+        domain=None,
+        secure=config.cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def require_browser_authorization(
+    config: AuthConfig, state: str, cookies: Mapping[str, str]
+) -> str:
+    if re.fullmatch(r"[a-f0-9]{64}", state):
+        name = _oauth_cookie_name(config, state)
+        verifier = cookies.get(name, "")
+        if re.fullmatch(r"[A-Za-z0-9_-]{43}", verifier):
+            expected = hashlib.sha256(verifier.encode("ascii")).hexdigest()
+            if hmac.compare_digest(state, expected):
+                return name
+    raise StateError("Authorization state is missing or belongs to another browser")
 
 
 def validate_prompt(prompt: str | None) -> str | None:
@@ -132,9 +172,7 @@ def user_menu_dict(
         "roles": roles,
         "role_label": label,
         "avatar_url": avatar_url if avatar_url is not None else user.picture,
-        "edit_profile_url": edit_profile_url
-        if edit_profile_url is not None
-        else user.profile_url,
+        "edit_profile_url": edit_profile_url if edit_profile_url is not None else user.profile_url,
         "subject": user.subject,
         "profile_version": user.profile_version,
     }

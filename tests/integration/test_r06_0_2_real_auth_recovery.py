@@ -56,7 +56,9 @@ def test_real_auth_013_automatic_registration_recovery_e2e() -> None:
 
     async def run() -> None:
         with TemporaryDirectory() as directory:
-            store = FileCredentialsStore(Path(directory) / "credentials.json")
+            store = FileCredentialsStore(
+                Path(directory) / "credentials.json", encryption_key=bytes(range(32))
+            )
             client1 = AsyncAuthClient(config, credentials_store=store)
             try:
                 report = await client1.initialize()

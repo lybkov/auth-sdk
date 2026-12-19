@@ -73,6 +73,7 @@ def test_runnable_examples_import_and_build_r35(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LYBKOV_AUTH_STORAGE_ENCRYPTION_KEY", "ZmZm" * 10 + "ZmY=")
     for rel in (
         "examples/core_sync/app.py",
         "examples/core_async/app.py",

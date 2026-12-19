@@ -103,6 +103,7 @@ class AuthConfig:
     access_mode: Literal["owner_only", "owner-only", "multi_user", "multi-user"] = "multi_user"
     credentials_store: str | Path | None = None
     session_store: str | None = None
+    storage_encryption_key: SecretValue | bytes | None = field(default=None, repr=False)
     diagnostics_enabled: bool = True
     diagnostics_interval: float = 300.0
     timeout: float = 5.0
@@ -305,6 +306,7 @@ class AuthConfig:
         access_mode_raw = optional("ACCESS_MODE") or "multi_user"
         samesite_raw = (optional("COOKIE_SAMESITE") or "lax").lower()
 
+        storage_key = optional("STORAGE_ENCRYPTION_KEY")
         return cls(
             issuer=issuer,
             application_slug=optional("APPLICATION_SLUG"),
@@ -323,6 +325,7 @@ class AuthConfig:
             access_mode=access_mode_raw,  # type: ignore[arg-type]
             credentials_store=optional("CREDENTIALS_STORE"),
             session_store=optional("SESSION_STORE"),
+            storage_encryption_key=SecretValue(storage_key) if storage_key else None,
             diagnostics_enabled=_bool(diag_enabled_raw) if diag_enabled_raw else True,
             diagnostics_interval=float(diag_interval_raw) if diag_interval_raw else 300.0,
             timeout=float(timeout_raw) if timeout_raw else 5.0,

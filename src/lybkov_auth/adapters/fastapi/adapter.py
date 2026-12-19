@@ -26,8 +26,10 @@ from ...models.user import AccessDecision, UserContext
 from ...permissions.guard import MAX_STREAM_RECHECK_SECONDS, WS_CLOSE_UNAUTHORIZED
 from .._bff import (
     async_safe_registration_status,
+    browser_authorization,
     error_payload,
     error_to_http_status,
+    require_browser_authorization,
     user_profile_dict,
     validate_prompt,
     validate_return_url,
@@ -43,6 +45,7 @@ async def _invoke_hook(hook: Callable[..., Any] | None, *args: Any) -> None:
     res = hook(*args)
     if inspect.isawaitable(res):
         await res
+
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -201,26 +204,35 @@ class FastAPIAuth:
                 ) -> Any:
                     safe_return_to = validate_return_url(return_to, self.config)
                     safe_prompt = validate_prompt(prompt)
+                    state, browser_cookie = browser_authorization(self.config)
                     url, _pending = await self.core.oauth.create_authorization_url(
+                        state=state,
                         prompt=safe_prompt,
                         return_to=safe_return_to,
                     )
-                    return RedirectResponse(url=url, status_code=302)
+                    response = RedirectResponse(url=url, status_code=302)
+                    _set_cookie(response, browser_cookie)
+                    return response
 
             if "callback" not in disabled:
 
                 @router.get("/callback")
                 async def callback(
+                    request: Request,
                     code: str,
                     state: str,
                     iss: str | None = None,
                     return_to: str | None = None,
                 ) -> Any:
+                    cookie_name = require_browser_authorization(self.config, state, request.cookies)
                     result = await self.core.oauth.exchange_code(code, state=state, iss=iss)
                     session = await self.core.sessions.create_session(result.tokens, result.user)
                     await _invoke_hook(self._on_login, result.user, session)
                     target = validate_return_url(return_to or result.return_to, self.config)
                     resp = RedirectResponse(url=target, status_code=302)
+                    resp.delete_cookie(
+                        cookie_name, path="/", secure=self.config.cookie_secure, samesite="lax"
+                    )
                     sess_cookie, csrf_cookie = self.core.sessions.cookies(session)
                     _set_cookie(resp, sess_cookie)
                     _set_cookie(resp, csrf_cookie)

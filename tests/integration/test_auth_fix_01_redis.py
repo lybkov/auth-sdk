@@ -15,7 +15,6 @@ from lybkov_auth import (
     AuthConfig,
     ClientConfigurationError,
     SecretValue,
-    SessionExpiredError,
     generate_instance_keypair,
 )
 from lybkov_auth.models.session import OAuthTokens, UserContext
@@ -34,7 +33,9 @@ def _redis_available() -> bool:
         return False
 
 
-pytestmark = pytest.mark.skipif(not _redis_available(), reason="Redis not available on localhost:6379")
+pytestmark = pytest.mark.skipif(
+    not _redis_available(), reason="Redis not available on localhost:6379"
+)
 
 
 def _make_config(jwk: dict[str, object] | None = None, **overrides: object) -> AuthConfig:
@@ -60,7 +61,7 @@ def _multiprocess_worker(
 ) -> None:
     cfg = _make_config(jwk=jwk)
     store = RedisSessionStore(redis_url, config=cfg, namespace=namespace, encryption_key=b"0" * 32)
-    # Use a local transport where /oauth/token succeeds once; a second call would fail with invalid_grant
+    # A second call to the local token transport would fail with invalid_grant.
     calls = {"token": 0}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -100,7 +101,9 @@ def _multiprocess_worker(
                     "token_type": "access_token",
                     "expires_at": (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)).isoformat(),
                     "session_id": "11111111-1111-1111-1111-111111111111",
-                    "session_expires_at": (dt.datetime.now(dt.UTC) + dt.timedelta(days=14)).isoformat(),
+                    "session_expires_at": (
+                        dt.datetime.now(dt.UTC) + dt.timedelta(days=14)
+                    ).isoformat(),
                 },
             )
         return httpx.Response(404)
@@ -122,7 +125,9 @@ def _multiprocess_worker(
 async def test_t02_t03_t04_t05_t06_t07_ttl_and_auto_refresh_after_300s_and_idle() -> None:
     priv_jwk, _ = generate_instance_keypair()
     cfg = _make_config(jwk=priv_jwk)
-    store = AsyncRedisSessionStore(REDIS_URL, config=cfg, namespace="t-ttl", encryption_key=b"0" * 32)
+    store = AsyncRedisSessionStore(
+        REDIS_URL, config=cfg, namespace="t-ttl", encryption_key=b"0" * 32
+    )
     await store._client.execute("FLUSHDB")
 
     token_calls = 0
@@ -164,7 +169,9 @@ async def test_t02_t03_t04_t05_t06_t07_ttl_and_auto_refresh_after_300s_and_idle(
                     "token_type": "access_token",
                     "expires_at": (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)).isoformat(),
                     "session_id": "11111111-1111-1111-1111-111111111111",
-                    "session_expires_at": (dt.datetime.now(dt.UTC) + dt.timedelta(days=14)).isoformat(),
+                    "session_expires_at": (
+                        dt.datetime.now(dt.UTC) + dt.timedelta(days=14)
+                    ).isoformat(),
                 },
             )
         return httpx.Response(404)
@@ -179,7 +186,12 @@ async def test_t02_t03_t04_t05_t06_t07_ttl_and_auto_refresh_after_300s_and_idle(
             session_expires_at=now + dt.timedelta(days=14),
         )
         # Simulate 300s production access token TTL expired after 6m / 30m / 24h idle
-        for idle_delta in (dt.timedelta(seconds=301), dt.timedelta(minutes=6), dt.timedelta(minutes=30), dt.timedelta(hours=24)):
+        for idle_delta in (
+            dt.timedelta(seconds=301),
+            dt.timedelta(minutes=6),
+            dt.timedelta(minutes=30),
+            dt.timedelta(hours=24),
+        ):
             token_calls = 0
             tokens = OAuthTokens(
                 access_token="at-1",
@@ -190,7 +202,11 @@ async def test_t02_t03_t04_t05_t06_t07_ttl_and_auto_refresh_after_300s_and_idle(
             )
             sess = await client.sessions.create_session(tokens, user)
             sess_ttl = int(await store._client.execute("TTL", store._keys.sess(sess.id)))
-            sid_ttl = int(await store._client.execute("TTL", store._keys.sid("11111111-1111-1111-1111-111111111111")))
+            sid_ttl = int(
+                await store._client.execute(
+                    "TTL", store._keys.sid("11111111-1111-1111-1111-111111111111")
+                )
+            )
             assert abs(sess_ttl - sid_ttl) <= 2
             assert sess_ttl > 13 * 86400
 
@@ -210,7 +226,9 @@ async def test_t02_t03_t04_t05_t06_t07_ttl_and_auto_refresh_after_300s_and_idle(
 async def test_t11_t12_50_parallel_requests_single_rotation() -> None:
     priv_jwk, _ = generate_instance_keypair()
     cfg = _make_config(jwk=priv_jwk)
-    store = AsyncRedisSessionStore(REDIS_URL, config=cfg, namespace="t-50", encryption_key=b"0" * 32)
+    store = AsyncRedisSessionStore(
+        REDIS_URL, config=cfg, namespace="t-50", encryption_key=b"0" * 32
+    )
     await store._client.execute("FLUSHDB")
 
     token_calls = 0
@@ -252,7 +270,9 @@ async def test_t11_t12_50_parallel_requests_single_rotation() -> None:
                     "token_type": "access_token",
                     "expires_at": (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)).isoformat(),
                     "session_id": "11111111-1111-1111-1111-111111111111",
-                    "session_expires_at": (dt.datetime.now(dt.UTC) + dt.timedelta(days=14)).isoformat(),
+                    "session_expires_at": (
+                        dt.datetime.now(dt.UTC) + dt.timedelta(days=14)
+                    ).isoformat(),
                 },
             )
         return httpx.Response(404)
@@ -338,7 +358,9 @@ async def test_t22_t23_t24_t25_t40_invalid_client_preserves_session_and_no_secre
     assert cfg.refresh_lock_ttl_seconds >= 30.0
     assert cfg.refresh_lock_wait_seconds >= 20.0
 
-    store = AsyncRedisSessionStore(REDIS_URL, config=cfg, namespace="t-ic", encryption_key=b"0" * 32)
+    store = AsyncRedisSessionStore(
+        REDIS_URL, config=cfg, namespace="t-ic", encryption_key=b"0" * 32
+    )
     await store._client.execute("FLUSHDB")
 
     def handler(req: httpx.Request) -> httpx.Response:

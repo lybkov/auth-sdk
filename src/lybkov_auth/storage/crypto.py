@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import os
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..config import SecretValue
 from ..exceptions import ConfigurationError, StorageError
+
+
+def require_storage_key(key: SecretValue | bytes | None) -> bytes:
+    """Accept 32 raw bytes or a Base64-encoded key from secret configuration."""
+    if isinstance(key, SecretValue):
+        try:
+            key = base64.b64decode(key.get_secret_value(), validate=True)
+        except (ValueError, binascii.Error):
+            raise ConfigurationError("Storage encryption key must be valid Base64") from None
+    if not isinstance(key, bytes) or len(key) != 32:
+        raise ConfigurationError("Storage encryption requires a 32-byte key")
+    return key
 
 
 class StorageCipher:
@@ -36,13 +50,15 @@ class StorageCipher:
         return "enc:v1:" + base64.b64encode(nonce + ct).decode("ascii")
 
     def decrypt_text(self, payload: str, *, aad: str = "") -> str:
-        if not payload.startswith("enc:v1:"):
-            return payload
         if self._aead is None:
-            raise StorageError("Encrypted storage record requires an encryption key")
-        raw = base64.b64decode(payload[7:])
-        nonce, ct = raw[:12], raw[12:]
+            if payload.startswith("enc:"):
+                raise StorageError("Encrypted storage record requires an encryption key")
+            return payload
+        if not payload.startswith("enc:v1:"):
+            raise StorageError("Storage record has no supported encrypted format")
         try:
+            raw = base64.b64decode(payload[7:], validate=True)
+            nonce, ct = raw[:12], raw[12:]
             return self._aead.decrypt(nonce, ct, aad.encode("utf-8")).decode("utf-8")
-        except Exception as exc:
-            raise StorageError("Failed to decrypt storage record") from exc
+        except (binascii.Error, InvalidTag, ValueError):
+            raise StorageError("Failed to decrypt storage record") from None

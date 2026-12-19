@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from lybkov_auth import (
@@ -11,6 +12,7 @@ from lybkov_auth import (
     DeletionRequest,
     DeletionResult,
     FileCredentialsStore,
+    SecretValue,
 )
 
 
@@ -27,6 +29,7 @@ def delete_user_data(request: DeletionRequest) -> DeletionResult:
 
 def main() -> None:
     config = AuthConfig(
+        storage_encryption_key=SecretValue(os.environ["LYBKOV_AUTH_STORAGE_ENCRYPTION_KEY"]),
         issuer=PRODUCTION_ISSUER,
         application_slug="example",
         application_name="Example",
@@ -36,7 +39,9 @@ def main() -> None:
         post_logout_redirect_uri="https://example.lybkov.ru/",
         scopes=("openid", "profile", "email", "offline_access"),
     )
-    creds_store = FileCredentialsStore(Path("./data/auth_credentials.json"))
+    creds_store = FileCredentialsStore(
+        Path("./data/auth_credentials.json"), encryption_key=config.storage_encryption_key
+    )
 
     with AuthClient(config, credentials_store=creds_store) as auth:
         auth.data_deletion.register_handler(delete_user_data)

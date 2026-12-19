@@ -14,6 +14,11 @@ import httpx
 
 from .._version import __version__
 from ..config import AuthConfig, SecretValue
+from ..discovery import (
+    IMPLEMENTED_INTEGRATION_CONTRACT_VERSION,
+    MINIMUM_INTEGRATION_CONTRACT_VERSION,
+    SUPPORTED_API_VERSION,
+)
 from ..exceptions import (
     AuthError,
     ConfigurationError,
@@ -149,8 +154,8 @@ class _DiagnosticsState:
             reported_at=utcnow(),
             application_version=self.config.application_version,
             sdk=SdkInfo(name=SDK_NAME, version=SDK_VERSION),
-            auth_api_version="v1",
-            integration_contract_version="1.6",
+            auth_api_version=SUPPORTED_API_VERSION,
+            integration_contract_version=IMPLEMENTED_INTEGRATION_CONTRACT_VERSION,
             registration_contract_version="1.0",
             registration_recovery_contract_version=reg_ver,
             data_deletion_contract_version="1.0" if del_enabled else None,
@@ -167,6 +172,7 @@ class _DiagnosticsState:
             "sdk": report.sdk.to_dict() if report.sdk else None,
             "auth_api_version": report.auth_api_version,
             "integration_contract_version": report.integration_contract_version,
+            "minimum_integration_contract_version": MINIMUM_INTEGRATION_CONTRACT_VERSION,
             "registration_recovery_contract_version": report.registration_recovery_contract_version,
             "capabilities": report.capabilities.to_dict(),
         }

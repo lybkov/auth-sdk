@@ -28,3 +28,18 @@
    - сверять `refresh_token_digest(sess.tokens.refresh_token) == old_refresh_digest` в `begin_rotation` и `complete_rotation` (возвращать `RotationClaim(status="stale")` при расхождении);
    - в `complete_rotation` проверять наличие активной сессии и действующей аренды (`owner`, `not completed`, `lease_expires_at > now`); если сессия была удалена/отозвана, возвращать `False` и никогда не восстанавливать её.
 5. **Корректное аварийное восстановление:** использовать `resolve_rotation_operation(...)` из `lybkov_auth.storage.interfaces`, чтобы при захвате истёкшей аренды после падения процесса сохранялись `operation_id`, `source_generation`, `protocol_version`, `binding_key_id` и увеличивался счётчик `attempts`.
+
+## Шифрование файлов и состояния OAuth
+
+`FileCredentialsStore` шифрует весь документ регистрации, а `FileSessionStore`
+шифрует документ с сессиями и состоянием ротации. Для обоих обязателен отдельный
+32-байтовый ключ. Путь, назначение данных и `namespace` включаются в данные
+аутентификации. При использовании `AuthConfig.credentials_store` задайте
+`storage_encryption_key`. Порядок переноса существующих файлов описан в
+[инструкции миграции](MIGRATION.md).
+
+`RedisPendingAuthorizationStore` и `AsyncRedisPendingAuthorizationStore`
+требуют отдельного ключа для PKCE и состояния OAuth. Контекст шифрования
+включает полный ключ Redis. SQLite, PostgreSQL, Django ORM и асинхронный
+SQLAlchemy шифруют состояние OAuth, если задан `encryption_key`. При заданном
+ключе чтение открытой записи отклоняется.

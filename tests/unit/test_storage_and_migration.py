@@ -36,7 +36,7 @@ def test_memory_and_file_storage_with_cas_and_symlink_protection_t45_t46_t49(
     assert loaded is not None and loaded.client_id == "c1"
 
     file_path = tmp_path / "creds.json"
-    fstore = FileCredentialsStore(file_path)
+    fstore = FileCredentialsStore(file_path, encryption_key=b"f" * 32)
     fstore.save(RegistrationState(app_id="example", instance_private_jwk=priv, client_id="c1"))
     assert (file_path.stat().st_mode & 0o777) == 0o600
     with pytest.raises(StateConflictError):
@@ -45,7 +45,7 @@ def test_memory_and_file_storage_with_cas_and_symlink_protection_t45_t46_t49(
     symlink_path = tmp_path / "link.json"
     symlink_path.symlink_to(file_path)
     with pytest.raises(StorageError):
-        FileCredentialsStore(symlink_path).load()
+        FileCredentialsStore(symlink_path, encryption_key=b"f" * 32).load()
 
     lock = InMemoryLock()
     assert lock.acquire("k1", "owner-1", 5.0) is True
@@ -123,16 +123,16 @@ def test_migrate_legacy_auth_sdk_credentials_file_t59(tmp_path: Path) -> None:
     }
     legacy_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
 
-    res1 = migrate_credentials_file(legacy_path, target_path)
+    res1 = migrate_credentials_file(legacy_path, target_path, encryption_key=b"f" * 32)
     assert res1.status == "migrated"
     assert res1.client_id == "legacy-client-id"
     assert legacy_path.exists()  # source preserved!
 
     # Idempotent second run
-    res2 = migrate_credentials_file(legacy_path, target_path)
+    res2 = migrate_credentials_file(legacy_path, target_path, encryption_key=b"f" * 32)
     assert res2.status == "already_migrated"
 
-    loaded = FileCredentialsStore(target_path).load()
+    loaded = FileCredentialsStore(target_path, encryption_key=b"f" * 32).load()
     assert loaded is not None
     assert loaded.client_id == "legacy-client-id"
     assert loaded.client_secret is not None

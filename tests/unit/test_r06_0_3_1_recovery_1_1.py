@@ -128,7 +128,7 @@ def test_t01_to_t06_t18_t20_t21_t22_t24_auto_recovery_1_1_sync_and_async(
             raise AssertionError(f"Unexpected path: {path}")
 
         with TemporaryDirectory() as d:
-            store = FileCredentialsStore(Path(d) / "creds.json")
+            store = FileCredentialsStore(Path(d) / "creds.json", encryption_key=bytes(range(32)))
             c1 = AsyncAuthClient(
                 _cfg(), credentials_store=store, transport=httpx.MockTransport(server)
             )
@@ -230,7 +230,7 @@ def test_t07_t11_t12_t13_t14_t16_t17_error_states_and_storage_failure() -> None:
             raise AssertionError(f"Unexpected path: {path}")
 
         with TemporaryDirectory() as d:
-            store = FileCredentialsStore(Path(d) / "creds.json")
+            store = FileCredentialsStore(Path(d) / "creds.json", encryption_key=bytes(range(32)))
             client = AuthClient(
                 _cfg(), credentials_store=store, transport=httpx.MockTransport(err_server)
             )
@@ -300,7 +300,7 @@ def test_t07_t11_t12_t13_t14_t16_t17_error_states_and_storage_failure() -> None:
         raise AssertionError(f"Unexpected path: {path}")
 
     with TemporaryDirectory() as d:
-        store = FileCredentialsStore(Path(d) / "creds.json")
+        store = FileCredentialsStore(Path(d) / "creds.json", encryption_key=bytes(range(32)))
         c = AuthClient(_cfg(), credentials_store=store, transport=httpx.MockTransport(ok_server))
         try:
             c.registration.prepare_connect_intent(verification_method="admin_manual")
@@ -328,14 +328,14 @@ def test_t08_t09_t10_multiprocess_concurrent_registration_and_crash_recovery() -
     worker_code = """
 import os, sys, time
 from pathlib import Path
-from lybkov_auth import AuthClient, AuthConfig, RegistrationPendingError
+from lybkov_auth import PRODUCTION_ISSUER, AuthClient, AuthConfig, RegistrationPendingError
 from lybkov_auth.storage.sqlite import SQLiteStorage
 
 db_path = Path(sys.argv[1])
 mode = sys.argv[2]
 storage = SQLiteStorage(db_path)
 cfg = AuthConfig(
-    issuer="https://auth.lybkov.ru",
+    issuer=PRODUCTION_ISSUER,
     application_slug="mp-app",
     application_name="MP App",
     application_url="https://mp.example",

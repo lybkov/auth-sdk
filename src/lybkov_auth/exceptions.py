@@ -12,10 +12,16 @@ from typing import Any
 _SECRET_PATTERNS = (
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE),
     re.compile(r"(Basic\s+)[A-Za-z0-9+/=]+", re.IGNORECASE),
-    re.compile(r"(apat_v\d+_[A-Za-z0-9_]+)"),
-    re.compile(r"(client_secret=)[^&\s]+", re.IGNORECASE),
-    re.compile(r"(refresh_token=)[^&\s]+", re.IGNORECASE),
-    re.compile(r"(access_token=)[^&\s]+", re.IGNORECASE),
+    re.compile(r"apat_v\d+_[A-Za-z0-9_]+"),
+    re.compile(
+        r"((?:client_secret|refresh_token|access_token|id_token|code_verifier)=)[^&\s]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'("(?:client_secret|refresh_token|access_token|id_token|code_verifier|d)"\s*:\s*)'
+        r'"(?:\\.|[^"\\])*"',
+        re.IGNORECASE,
+    ),
     re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----"),
 )
 

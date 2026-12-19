@@ -148,7 +148,7 @@ def test_original_auth_sdk_migration_r26_to_r30(tmp_path: Path) -> None:
 
     # 2. Migrate credentials and sessions to lybkov-auth 0.2.0
     new_reg_path = tmp_path / "lybkov_creds.json"
-    cred_res = migrate_credentials_file(orig_reg_path, new_reg_path)
+    cred_res = migrate_credentials_file(orig_reg_path, new_reg_path, encryption_key=b"f" * 32)
     assert cred_res.status == "migrated"
     assert cred_res.client_id == "orig-client-id"
 
@@ -170,7 +170,7 @@ def test_original_auth_sdk_migration_r26_to_r30(tmp_path: Path) -> None:
     # 3. Verify migrated credentials & session in new SDK + restart persistence
     with AuthClient(
         new_cfg,
-        credentials_store=FileCredentialsStore(new_reg_path),
+        credentials_store=FileCredentialsStore(new_reg_path, encryption_key=b"f" * 32),
         session_store=RedisSessionStore(REAL_REDIS_URL, config=new_cfg),
     ) as client1:
         assert client1.credentials.verify() is True
@@ -178,7 +178,7 @@ def test_original_auth_sdk_migration_r26_to_r30(tmp_path: Path) -> None:
         assert loaded_sess.user.subject == "550e8400-e29b-41d4-a716-446655440000"
 
     # Idempotent repeat migration (R29)
-    cred_res2 = migrate_credentials_file(orig_reg_path, new_reg_path)
+    cred_res2 = migrate_credentials_file(orig_reg_path, new_reg_path, encryption_key=b"f" * 32)
     assert cred_res2.status == "already_migrated"
 
 

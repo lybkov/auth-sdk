@@ -76,3 +76,7 @@ Refresh Recovery prevents token family loss if an application crashes or loses t
 - **Data Deletion:** `auth.data_deletion.register_capability(...)` and webhook handlers process signed deletion requests idempotently with receipts.
 - **Migration (`0.2.1` / original `auth-sdk` -> `0.3.1`):** Existing `client_id`, `client_secret`, and `LocalSession` records are preserved; `token_generation` defaults to `1` for legacy sessions. `migrate_redis_sessions()` uses an owner-renewed Redis lock and atomic Lua moves (no re-import of deleted/revoked sessions).
 - **Errors:** Transient `AuthUnavailableError` / `RateLimitError` preserve pending recovery operations with bounded exponential backoff + jitter; terminal `OAuthFlowError` / `SessionExpiredError` clean up the revoked local session.
+
+Для файлового хранилища credentials задайте независимый ключ через
+`LYBKOV_AUTH_STORAGE_ENCRYPTION_KEY`. Для существующих файлов credentials
+и сессий выполните [миграцию формата](docs/MIGRATION.md).

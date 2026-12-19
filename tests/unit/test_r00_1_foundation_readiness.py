@@ -54,7 +54,8 @@ def test_r00_1_02_integration_contract_1_4() -> None:
     assert SUPPORTED_INTEGRATION_CONTRACT_MINOR == 4
     client = AsyncAuthClient(make_config())
     report = client.diagnostics.build_report()
-    assert report.integration_contract_version == "1.4"
+    assert report.integration_contract_version == "1.6"
+    assert client.diagnostics.well_known_payload()["minimum_integration_contract_version"] == "1.4"
     assert report.sdk is not None
     assert report.sdk.version == __version__
 
@@ -131,6 +132,8 @@ def test_r00_1_04_05_17_fastapi_return_to_prompt_and_hooks(keyring: KeyRing) -> 
                     "session_expires_at": (utcnow() + timedelta(hours=1)).isoformat(),
                 },
             )
+        if request.url.path == "/oauth/revoke":
+            return httpx.Response(204)
         return json_response(404, {})
 
     _captured_nonce: dict[str, str] = {"value": ""}

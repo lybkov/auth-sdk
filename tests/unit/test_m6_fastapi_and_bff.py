@@ -100,7 +100,9 @@ def _make_fastapi_app(
                 },
             )
         if request.url.path.startswith("/oauth/userinfo/picture/"):
-            return httpx.Response(200, content=b"<svg/>", headers={"Content-Type": "image/svg+xml"})
+            return httpx.Response(
+                200, content=b"png fixture", headers={"Content-Type": "image/png"}
+            )
         if request.url.path == "/oauth/revoke":
             return json_response(200, {})
         if request.url.path == "/api/v1/applications/diagnostics/report":
@@ -198,15 +200,24 @@ def test_fastapi_bff_login_routes_rbac_fail_closed_and_ws_f01_to_f20_b01_to_b10(
         req_obj = auth.core._pending_store._items[oauth_state]  # type: ignore[attr-defined]
         state["nonce"] = req_obj.nonce
 
-        cb_resp = client.get(
-            f"/auth/callback?code=c1&state={oauth_state}&iss={TEST_ISSUER}&return_to=//evil.com",
-            follow_redirects=False,
+        callback_path = (
+            f"/auth/callback?code=c1&state={oauth_state}&iss={TEST_ISSUER}&return_to=//evil.com"
         )
+        client.cookies.clear()
+        rejected = client.get(callback_path, follow_redirects=False)
+        assert rejected.json()["error"]["code"] == "invalid_state"
+        client.cookies.update(login_resp.cookies)
+
+        cb_resp = client.get(callback_path, follow_redirects=False)
         assert cb_resp.status_code == 302
         assert cb_resp.headers["location"] == "/"
         assert "lybkov_auth_session" in cb_resp.cookies
         assert "lybkov_auth_csrf" in cb_resp.cookies
         csrf = cb_resp.cookies["lybkov_auth_csrf"]
+        client.cookies.update(login_resp.cookies)
+        rejected = client.get(callback_path, follow_redirects=False)
+        assert rejected.json()["error"]["code"] == "invalid_state"
+
 
         # Authenticated routes
         assert client.get("/api/profile").status_code == 200

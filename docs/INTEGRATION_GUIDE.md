@@ -177,3 +177,9 @@ auth.initialize(send_diagnostics=True, start_periodic_diagnostics=True)
 ```
 
 Дополнительные разделы: [CONFIGURATION.md](CONFIGURATION.md), [REGISTRATION.md](REGISTRATION.md), [REGISTRATION_RECOVERY.md](REGISTRATION_RECOVERY.md), [CREDENTIALS.md](CREDENTIALS.md), [AUTHORIZATION.md](AUTHORIZATION.md), [SESSIONS.md](SESSIONS.md), [STORAGE_ADAPTERS.md](STORAGE_ADAPTERS.md), [DATA_DELETION.md](DATA_DELETION.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [MIGRATION.md](MIGRATION.md), [SECURITY.md](SECURITY.md), [API_REFERENCE.md](API_REFERENCE.md).
+
+FastAPI и Django связывают вход и callback с браузером через отдельную
+HttpOnly cookie. Размещайте оба маршрута на одном HTTPS origin и оставляйте
+`cookie_secure=True` в рабочей среде. При ошибке отзыва refresh-токена локальная
+сессия удаляется, а BFF возвращает ошибку Auth. Для аватаров используйте PNG,
+JPEG или WebP, размещённые на origin Auth.

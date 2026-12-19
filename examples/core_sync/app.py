@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from lybkov_auth import (
@@ -11,6 +12,7 @@ from lybkov_auth import (
     DeletionRequest,
     DeletionResult,
     FileCredentialsStore,
+    SecretValue,
 )
 
 
@@ -25,6 +27,7 @@ def delete_user_data(request: DeletionRequest) -> DeletionResult:
 
 def build_client(issuer: str = PRODUCTION_ISSUER) -> AuthClient:
     config = AuthConfig(
+        storage_encryption_key=SecretValue(os.environ["LYBKOV_AUTH_STORAGE_ENCRYPTION_KEY"]),
         issuer=issuer,
         application_slug="example-sync",
         application_name="Example Sync App",
@@ -34,7 +37,12 @@ def build_client(issuer: str = PRODUCTION_ISSUER) -> AuthClient:
         post_logout_redirect_uri="https://example.lybkov.ru/",
         scopes=("openid", "profile", "email", "offline_access"),
     )
-    client = AuthClient(config, credentials_store=FileCredentialsStore(Path("./data/creds.json")))
+    client = AuthClient(
+        config,
+        credentials_store=FileCredentialsStore(
+            Path("./data/creds.json"), encryption_key=config.storage_encryption_key
+        ),
+    )
     client.data_deletion.register_handler(delete_user_data)
     return client
 

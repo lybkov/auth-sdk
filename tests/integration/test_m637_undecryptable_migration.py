@@ -6,7 +6,15 @@ import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from lybkov_auth import AuthConfig, LocalSession, OAuthTokens, SecretValue, UserContext, user_menu_dict
+
+from lybkov_auth import (
+    AuthConfig,
+    LocalSession,
+    OAuthTokens,
+    SecretValue,
+    UserContext,
+    user_menu_dict,
+)
 from lybkov_auth.storage import SyncRedisClient
 from lybkov_auth.storage.migration import (
     _mig_done_key,

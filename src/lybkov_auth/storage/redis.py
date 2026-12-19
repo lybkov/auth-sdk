@@ -18,6 +18,7 @@ from ..exceptions import ConfigurationError, StateError
 from ..models.common import utcnow
 from ..models.session import AuthorizationRequest, LocalSession
 from ._redis_client import AsyncRedisClient, SyncRedisClient
+from .crypto import StorageCipher, require_storage_key
 from .interfaces import RotationClaim, RotationRecord, refresh_token_digest
 
 _LUA_CREATE = """
@@ -357,16 +358,12 @@ def _parse_rotation_record(raw: str) -> RotationRecord | None:
                 else None
             ),
             operation_id=(
-                str(data["operation_id"])
-                if data.get("operation_id") is not None
-                else None
+                str(data["operation_id"]) if data.get("operation_id") is not None else None
             ),
             source_generation=int(data.get("source_generation", 1)),
             protocol_version=str(data.get("protocol_version", "1.0")),
             binding_key_id=(
-                str(data["binding_key_id"])
-                if data.get("binding_key_id") is not None
-                else None
+                str(data["binding_key_id"]) if data.get("binding_key_id") is not None else None
             ),
             operation_status=str(data.get("operation_status", "pending")),
             attempts=int(data.get("attempts", 0)),
@@ -877,7 +874,9 @@ class RedisPendingAuthorizationStore:
         namespace: str | None = None,
         key_prefix: str = "lybkov_auth:v1",
         socket_timeout: float = 2.0,
+        encryption_key: SecretValue | bytes | None = None,
     ) -> None:
+        self._cipher = StorageCipher(require_storage_key(encryption_key))
         self._client = SyncRedisClient(redis_url, socket_timeout=socket_timeout)
         self._keys = _RedisKeyspace(key_prefix, derive_namespace(config, namespace))
 
@@ -886,16 +885,20 @@ class RedisPendingAuthorizationStore:
 
     def put(self, request: AuthorizationRequest) -> None:
         ttl = max(1000, _ttl_ms(request.expires_at))
-        raw = json.dumps(request.to_dict(), separators=(",", ":"))
-        res = self._client.execute("SET", self._keys.pending(request.state), raw, "NX", "PX", ttl)
+        key = self._keys.pending(request.state)
+        raw = self._cipher.encrypt_text(
+            json.dumps(request.to_dict(), separators=(",", ":")), aad=key
+        )
+        res = self._client.execute("SET", key, raw, "NX", "PX", ttl)
         if res is None:
             raise StateError("authorization state collision")
 
     def consume(self, state: str) -> AuthorizationRequest | None:
-        raw = _decode_str(self._client.execute("GETDEL", self._keys.pending(state)))
+        key = self._keys.pending(state)
+        raw = _decode_str(self._client.execute("GETDEL", key))
         if raw is None:
             return None
-        req = AuthorizationRequest.from_dict(json.loads(raw))
+        req = AuthorizationRequest.from_dict(json.loads(self._cipher.decrypt_text(raw, aad=key)))
         return None if req.is_expired() else req
 
 
@@ -908,7 +911,9 @@ class AsyncRedisPendingAuthorizationStore:
         namespace: str | None = None,
         key_prefix: str = "lybkov_auth:v1",
         socket_timeout: float = 2.0,
+        encryption_key: SecretValue | bytes | None = None,
     ) -> None:
+        self._cipher = StorageCipher(require_storage_key(encryption_key))
         self._client = AsyncRedisClient(redis_url, socket_timeout=socket_timeout)
         self._keys = _RedisKeyspace(key_prefix, derive_namespace(config, namespace))
 
@@ -917,18 +922,20 @@ class AsyncRedisPendingAuthorizationStore:
 
     async def put(self, request: AuthorizationRequest) -> None:
         ttl = max(1000, _ttl_ms(request.expires_at))
-        raw = json.dumps(request.to_dict(), separators=(",", ":"))
-        res = await self._client.execute(
-            "SET", self._keys.pending(request.state), raw, "NX", "PX", ttl
+        key = self._keys.pending(request.state)
+        raw = self._cipher.encrypt_text(
+            json.dumps(request.to_dict(), separators=(",", ":")), aad=key
         )
+        res = await self._client.execute("SET", key, raw, "NX", "PX", ttl)
         if res is None:
             raise StateError("authorization state collision")
 
     async def consume(self, state: str) -> AuthorizationRequest | None:
-        raw = _decode_str(await self._client.execute("GETDEL", self._keys.pending(state)))
+        key = self._keys.pending(state)
+        raw = _decode_str(await self._client.execute("GETDEL", key))
         if raw is None:
             return None
-        req = AuthorizationRequest.from_dict(json.loads(raw))
+        req = AuthorizationRequest.from_dict(json.loads(self._cipher.decrypt_text(raw, aad=key)))
         return None if req.is_expired() else req
 
 

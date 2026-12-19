@@ -160,8 +160,8 @@ def test_profile_and_protected_avatar_t38_t39() -> None:
         if request.url.path.startswith("/oauth/userinfo/picture/"):
             return httpx.Response(
                 200,
-                content=b"<svg/>",
-                headers={"Content-Type": "image/svg+xml", "Cache-Control": "no-store"},
+                content=b"png fixture",
+                headers={"Content-Type": "image/png", "Cache-Control": "no-store"},
             )
         return json_response(404, {})
 
@@ -173,8 +173,8 @@ def test_profile_and_protected_avatar_t38_t39() -> None:
         assert user.has_role("administrator") is True
 
         pic = auth.profile.get_avatar("at-1", picture_url=user.picture)
-        assert pic.content == b"<svg/>"
-        assert pic.content_type == "image/svg+xml"
+        assert pic.content == b"png fixture"
+        assert pic.content_type == "image/png"
         assert "portal/profile" in auth.profile.build_profile_url()
 
 

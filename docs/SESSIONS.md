@@ -10,3 +10,6 @@
   - `logout_local(session_id)` — отзыв `refresh_token` и удаление локальной сессии.
   - `logout_global(session_id)` — удаление локальной сессии и формирование URL RP-Initiated Logout.
   - `revoke_matching(subject, sid)` — отзыв всех сессий пользователя/сессии при Back-Channel Logout.
+
+`logout_local()` удаляет локальную сессию перед запросом отзыва refresh-токена.
+Если Auth отклоняет запрос или недоступен, SDK передаёт ошибку вызывающему коду.

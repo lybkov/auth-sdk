@@ -99,7 +99,12 @@ def test_registration_intent_approval_exchange_and_restart_t07_t08_t10_t12(tmp_p
             )
         return json_response(404, {})
 
-    cfg = make_config(client_id=None, client_secret=None, credentials_store=store_path)
+    cfg = make_config(
+        client_id=None,
+        client_secret=None,
+        credentials_store=store_path,
+        storage_encryption_key=bytes(range(32)),
+    )
     with AuthClient(cfg, transport=RouterTransport(handler)) as auth:
         chal = auth.registration.create_intent_challenge("example", "app.example.test")
         assert chal.challenge_id == "chal-1"
@@ -126,7 +131,7 @@ def test_registration_intent_approval_exchange_and_restart_t07_t08_t10_t12(tmp_p
 
 
 def test_rejected_request_raises_without_resubmit_t09(tmp_path: Path) -> None:
-    store = FileCredentialsStore(tmp_path / "creds.json")
+    store = FileCredentialsStore(tmp_path / "creds.json", encryption_key=bytes(range(32)))
     priv, _ = generate_instance_keypair()
     store.save(RegistrationState(app_id="example", instance_private_jwk=priv, request_id="req-rej"))
 
@@ -154,7 +159,7 @@ def test_concurrent_registration_lock_t11() -> None:
 
 
 def test_credential_recovery_and_rotation_crash_t13_t14_t15_t16(tmp_path: Path) -> None:
-    store = FileCredentialsStore(tmp_path / "creds.json")
+    store = FileCredentialsStore(tmp_path / "creds.json", encryption_key=bytes(range(32)))
     priv, pub = generate_instance_keypair()
     store.save(
         RegistrationState(

@@ -165,7 +165,7 @@ def test_sec01_sec03_sec04_ed25519_only_no_hs256_and_no_secret_only() -> None:
 
 def test_sec10_normal_refresh_without_registered_key(tmp_path: Path) -> None:
     """SEC-10: Client without Ed25519 key performs normal refresh without Recovery headers."""
-    store = FileSessionStore(tmp_path / "sessions")
+    store = FileSessionStore(tmp_path / "sessions", encryption_key=b"s" * 32)
     sess = _expired_session()
     store.create(sess)
 
@@ -187,7 +187,7 @@ def test_sec10_normal_refresh_without_registered_key(tmp_path: Path) -> None:
 
 def test_sec12_no_unsafe_fallback_when_recovery_started(tmp_path: Path) -> None:
     """SEC-12: Once operation_id is persisted, never fall back to normal refresh."""
-    store = FileSessionStore(tmp_path / "sessions")
+    store = FileSessionStore(tmp_path / "sessions", encryption_key=b"s" * 32)
     sess = _expired_session()
     store.create(sess)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 from lybkov_auth import (
@@ -12,6 +13,7 @@ from lybkov_auth import (
     DeletionRequest,
     DeletionResult,
     FileCredentialsStore,
+    SecretValue,
 )
 
 
@@ -26,6 +28,7 @@ async def delete_user_data(request: DeletionRequest) -> DeletionResult:
 
 def build_client(issuer: str = PRODUCTION_ISSUER) -> AsyncAuthClient:
     config = AuthConfig(
+        storage_encryption_key=SecretValue(os.environ["LYBKOV_AUTH_STORAGE_ENCRYPTION_KEY"]),
         issuer=issuer,
         application_slug="example-async",
         application_name="Example Async App",
@@ -36,7 +39,10 @@ def build_client(issuer: str = PRODUCTION_ISSUER) -> AsyncAuthClient:
         scopes=("openid", "profile", "email", "offline_access"),
     )
     client = AsyncAuthClient(
-        config, credentials_store=FileCredentialsStore(Path("./data/creds.json"))
+        config,
+        credentials_store=FileCredentialsStore(
+            Path("./data/creds.json"), encryption_key=config.storage_encryption_key
+        ),
     )
     client.data_deletion.register_handler(delete_user_data)
     return client

@@ -126,7 +126,9 @@ def test_t01_t03_t04_t05_t14_t20_t24_lost_intent_response_and_restart() -> None:
             raise AssertionError(f"Unexpected path: {path}")
 
         with TemporaryDirectory() as directory:
-            store = FileCredentialsStore(Path(directory) / "credentials.json")
+            store = FileCredentialsStore(
+                Path(directory) / "credentials.json", encryption_key=bytes(range(32))
+            )
             first = AsyncAuthClient(
                 _cfg(), credentials_store=store, transport=httpx.MockTransport(server)
             )
@@ -163,7 +165,9 @@ def test_t01_t03_t04_t05_t14_t20_t24_lost_intent_response_and_restart() -> None:
 
                 local_status = await restarted.registration.get_registration_status()
                 assert local_status.intent_id == "durable-intent-1"
-                assert local_status.authorize_url == "https://auth.lybkov.ru/?connect=durable-intent-1"
+                assert (
+                    local_status.authorize_url == "https://auth.lybkov.ru/?connect=durable-intent-1"
+                )
                 assert local_status.requires_owner_confirmation is True
 
                 intent = await restarted.registration.prepare_connect_intent(
@@ -263,7 +267,9 @@ def test_t02_t07_t08_t09_t10_t11_t18_t19_t21_sync_and_credentials_loss_recovery(
         raise AssertionError(f"Unexpected path: {path}")
 
     with TemporaryDirectory() as directory:
-        store = FileCredentialsStore(Path(directory) / "credentials.json")
+        store = FileCredentialsStore(
+            Path(directory) / "credentials.json", encryption_key=bytes(range(32))
+        )
         client = AuthClient(_cfg(), credentials_store=store, transport=httpx.MockTransport(server))
         try:
             intent = client.registration.prepare_connect_intent(verification_method="admin_manual")
@@ -281,8 +287,7 @@ def test_t02_t07_t08_t09_t10_t11_t18_t19_t21_sync_and_credentials_loss_recovery(
             assert client.config.client_id == "pub-client-1"
             assert client.config.client_secret is not None
             assert (
-                client.config.client_secret.get_secret_value()
-                == "synthetic-secret-recovered-value"
+                client.config.client_secret.get_secret_value() == "synthetic-secret-recovered-value"
             )
             assert "synthetic-secret-recovered-value" not in caplog.text
         finally:
@@ -309,7 +314,9 @@ def test_t06_t12_t13_t22_concurrency_terminal_states_and_legacy_server() -> None
         raise AssertionError(f"Unexpected path: {request.url.path}")
 
     with TemporaryDirectory() as directory:
-        store = FileCredentialsStore(Path(directory) / "credentials.json")
+        store = FileCredentialsStore(
+            Path(directory) / "credentials.json", encryption_key=bytes(range(32))
+        )
         store.save(
             RegistrationState(
                 app_id="foundation-r06-probe",
@@ -343,9 +350,7 @@ def test_t06_t12_t13_t22_concurrency_terminal_states_and_legacy_server() -> None
     async def check_async_lock_and_terminal() -> None:
         alock = AsyncInMemoryLock()
         assert await alock.acquire("reg:foundation-r06-probe", "other", 10.0)
-        aclient = AsyncAuthClient(
-            _cfg(), lock=alock, transport=httpx.MockTransport(legacy_server)
-        )
+        aclient = AsyncAuthClient(_cfg(), lock=alock, transport=httpx.MockTransport(legacy_server))
         try:
             with pytest.raises(RegistrationPendingError):
                 await aclient.registration.ensure_registered()
@@ -353,6 +358,7 @@ def test_t06_t12_t13_t22_concurrency_terminal_states_and_legacy_server() -> None
             await aclient.aclose()
 
         for terminal in ("expired", "rejected"):
+
             def term_server(request: httpx.Request, st: str = terminal) -> httpx.Response:
                 body = json.loads(request.content.decode())
                 return httpx.Response(
@@ -369,7 +375,7 @@ def test_t06_t12_t13_t22_concurrency_terminal_states_and_legacy_server() -> None
                 )
 
             with TemporaryDirectory() as d2:
-                st2 = FileCredentialsStore(Path(d2) / "c.json")
+                st2 = FileCredentialsStore(Path(d2) / "c.json", encryption_key=bytes(range(32)))
                 c2 = AsyncAuthClient(
                     _cfg(), credentials_store=st2, transport=httpx.MockTransport(term_server)
                 )

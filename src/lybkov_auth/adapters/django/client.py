@@ -33,6 +33,7 @@ def get_django_config() -> AuthConfig:
         if isinstance(secret_val, SecretValue)
         else (SecretValue(str(secret_val)) if secret_val else None)
     )
+    storage_key = _opt("STORAGE_ENCRYPTION_KEY")
     return AuthConfig(
         issuer=str(_opt("ISSUER") or PRODUCTION_ISSUER),
         application_slug=_opt("APPLICATION_SLUG"),
@@ -50,6 +51,9 @@ def get_django_config() -> AuthConfig:
         access_mode=_opt("ACCESS_MODE") or "multi_user",
         credentials_store=_opt("CREDENTIALS_STORE"),
         session_store=_opt("SESSION_STORE"),
+        storage_encryption_key=SecretValue(storage_key)
+        if isinstance(storage_key, str)
+        else storage_key,
         diagnostics_enabled=bool(
             _opt("DIAGNOSTICS_ENABLED") if _opt("DIAGNOSTICS_ENABLED") is not None else True
         ),

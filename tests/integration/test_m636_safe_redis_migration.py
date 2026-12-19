@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
+
 from lybkov_auth import AuthConfig, LocalSession, OAuthTokens, SecretValue, UserContext
 from lybkov_auth.storage import SyncRedisClient
 from lybkov_auth.storage.migration import (
@@ -181,7 +182,9 @@ def test_concurrent_single_writer() -> None:
         with ThreadPoolExecutor(max_workers=3) as pool:
             results = list(pool.map(lambda _: run(), range(3)))
         writers = [r for r in results if r.migrated_sessions > 0 or r.already_done]
-        blocked = [r for r in results if r.lock_busy or (r.already_done and r.migrated_sessions == 0)]
+        blocked = [
+            r for r in results if r.lock_busy or (r.already_done and r.migrated_sessions == 0)
+        ]
         assert len(writers) >= 1
         assert sum(r.migrated_sessions for r in results) == len(ids) or any(
             r.already_done for r in results

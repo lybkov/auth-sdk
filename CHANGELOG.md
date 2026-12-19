@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Restrict credential-bearing requests to the Auth issuer origin.
+- Preserve validated permissions, roles and scopes when merging profiles.
+- Bind FastAPI and Django OAuth callbacks to the initiating browser.
+- Require encryption for file credentials and sessions and for Redis pending authorization.
+- Bound persisted UserInfo claims and restrict protected avatars to raster content.
+- Surface refresh token revocation errors after local logout.
+
+
 ## 0.5.1 (2026-12-17)
 
 - **Registration Recovery 1.1 (Integration Contract 1.6):** Integrated `POST /api/v1/applications/register-requests/intents/recovery/credentials` and `auto_recovery_available` from `/intents/recovery` for fully automatic server-to-server credential recovery after lost `exchange-credentials` or `recovery/credentials` responses without owner browser sessions or manual `recovery_challenge_id`.

@@ -61,3 +61,39 @@ print(res.migrated_sessions, res.skipped_sessions, res.lock_busy, res.lock_lost)
 | `FileRegistrationStore` | `FileCredentialsStore` |
 | `AuthSDKError` | `AuthError` |
 | `AuthorizationError` | `PermissionDeniedError` |
+
+## Обновление файловых хранилищ SEC-03
+
+Для каждого приложения выделите отдельный случайный ключ хранения из 32 байт и
+сохраните его в менеджере секретов. Получить значение для переменной
+`LYBKOV_AUTH_STORAGE_ENCRYPTION_KEY` можно командой `openssl rand -base64 32`.
+У передаваемых вручную `FileCredentialsStore` и `FileSessionStore` ключ задаётся
+параметром `encryption_key`. При передаче `bytes` используйте 32 исходных байта.
+При передаче `SecretValue` используйте текст Base64. Задайте каждому приложению
+свои `namespace` и пути файлов.
+
+Остановите процессы, которые записывают в старое хранилище, и создайте защищённую
+резервную копию. Выполните перенос credentials в отдельный файл через
+`migrate_credentials_file(old_path, new_path, encryption_key=key, namespace=namespace)`.
+В качестве `namespace` используйте значение целевого хранилища. При задании пути
+через `AuthConfig.credentials_store` SDK формирует его как
+`<issuer>|<application_slug или client_id>`. По завершении переключите приложение на
+`new_path`. Исходный файл сохраняется для отката. Ограничьте доступ к нему как
+к открытому секрету. Для копирования уже зашифрованного файла в новый передайте
+исходный ключ и пространство имён через `source_encryption_key` и
+`source_namespace`. Путь входит в контекст шифрования, поэтому смену пути
+выполняйте через миграцию.
+
+Для сессий создайте `FileSessionStore(path, encryption_key=key, namespace=namespace)`
+с текущим путём. Вызовите `migrate_legacy()` для старого открытого файла или
+`migrate_legacy(legacy_encryption_key=old_key)` для ранее шифрованных записей.
+Вызов атомарно заменяет файл и сохраняет записи ротации. Повторный запуск
+проверяет зашифрованный файл, оставляя его на месте. Для отката восстановите
+защищённую копию на прежний путь с прежней версией SDK.
+
+До обновления дождитесь истечения незавершённых OAuth-операций либо начните вход
+заново после обновления. FastAPI и Django выдают отдельную cookie для проверки
+браузера. При смене origin между входом и callback эта cookie браузером не
+передаётся. Документы Discovery должны указывать origin issuer для OAuth
+endpoints, которым передаются credentials. Защищённые SVG-аватары следует
+заменить на PNG, JPEG или WebP.

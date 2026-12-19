@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -78,22 +78,10 @@ class UserContext:
 
     def with_profile(self, profile: UserContext) -> UserContext:
         """Merge profile fields while preserving online-validated authz fields."""
-        return UserContext(
-            subject=self.subject,
-            issuer=self.issuer or profile.issuer,
-            application_id=self.application_id or profile.application_id,
-            client_id=self.client_id or profile.client_id,
-            scopes=self.scopes or profile.scopes,
-            permissions=self.permissions or profile.permissions,
-            roles=self.roles or profile.roles,
-            role=self.role or profile.role,
-            session_id=self.session_id or profile.session_id,
-            auth_time=self.auth_time or profile.auth_time,
-            amr=self.amr or profile.amr,
-            acr=self.acr or profile.acr,
-            token_type=self.token_type or profile.token_type,
-            expires_at=self.expires_at or profile.expires_at,
-            session_expires_at=self.session_expires_at or profile.session_expires_at,
+        if self.issuer is None or self.identity_key != profile.identity_key:
+            raise ValueError("Profile identity does not match the validated user")
+        return replace(
+            self,
             name=profile.name if profile.name is not None else self.name,
             preferred_username=(
                 profile.preferred_username
@@ -116,7 +104,6 @@ class UserContext:
             profile_url=profile.profile_url
             if profile.profile_url is not None
             else self.profile_url,
-            claims={**dict(self.claims), **dict(profile.claims)},
         )
 
     @classmethod
@@ -158,7 +145,11 @@ class UserContext:
             profile_version=profile_version,
             updated_at=updated_at,
             profile_url=str_or_none(payload.get("profile_url")),
-            claims=dict(payload),
+            claims={
+                key: value
+                for key in ("username", "display_name")
+                if isinstance(value := payload.get(key), str)
+            },
         )
 
     def to_dict(self) -> dict[str, Any]:

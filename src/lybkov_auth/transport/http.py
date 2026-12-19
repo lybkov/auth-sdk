@@ -13,7 +13,12 @@ import httpx
 from ..config import AuthConfig
 from ..exceptions import AuthUnavailableError, ConfigurationError, ResponseValidationError
 from .pinned import PinnedAsyncTransport, PinnedSyncTransport
-from .ssrf import reset_request_deadline, set_request_deadline, validate_outbound_url
+from .ssrf import (
+    require_issuer_origin,
+    reset_request_deadline,
+    set_request_deadline,
+    validate_outbound_url,
+)
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 
@@ -136,6 +141,8 @@ class SyncTransport:
     ) -> httpx.Response:
         total_timeout = timeout if timeout is not None else self._default_timeout
         deadline = time.monotonic() + total_timeout
+        if auth is not None or (headers is not None and "authorization" in httpx.Headers(headers)):
+            require_issuer_origin(url, self.config.issuer)
         validate_outbound_url(
             url,
             issuer=self.config.issuer,
@@ -282,6 +289,8 @@ class AsyncTransport:
     ) -> httpx.Response:
         total_timeout = timeout if timeout is not None else self._default_timeout
         deadline = time.monotonic() + total_timeout
+        if auth is not None or (headers is not None and "authorization" in httpx.Headers(headers)):
+            require_issuer_origin(url, self.config.issuer)
         validate_outbound_url(
             url,
             issuer=self.config.issuer,

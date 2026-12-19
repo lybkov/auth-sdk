@@ -300,9 +300,7 @@ class DjangoORMStorage:
                         existing_rec.completed
                         and existing_rec.old_refresh_digest == old_refresh_digest
                     ):
-                        return RotationClaim(
-                            status="completed", session=sess, record=existing_rec
-                        )
+                        return RotationClaim(status="completed", session=sess, record=existing_rec)
                     if not existing_rec.completed and meta_lease > now:
                         return RotationClaim(
                             status="in_progress", session=sess, record=existing_rec
@@ -449,7 +447,10 @@ class DjangoORMStorage:
                     namespace=self.namespace,
                     state=request.state,
                     expires_at=request.expires_at,
-                    payload=json.dumps(request.to_dict()),
+                    payload=self._cipher.encrypt_text(
+                        json.dumps(request.to_dict()),
+                        aad=f"pending:{self.namespace}:{request.state}",
+                    ),
                 )
             except IntegrityError:
                 raise StateError("authorization state collision") from None
@@ -471,7 +472,11 @@ class DjangoORMStorage:
             ).delete()
             if row.expires_at <= now:
                 return None
-            return AuthorizationRequest.from_dict(json.loads(str(row.payload)))
+            raw = self._cipher.decrypt_text(
+                str(row.payload), aad=f"pending:{self.namespace}:{state}"
+            )
+            request = AuthorizationRequest.from_dict(json.loads(raw))
+            return None if request.is_expired() else request
 
     # --- BackChannelOperationStore ---
     def begin(self, jti: str, expires_at: datetime) -> str:

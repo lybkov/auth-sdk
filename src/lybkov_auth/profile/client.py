@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -14,27 +14,25 @@ from ..exceptions import (
     AuthenticationError,
     ConfigurationError,
     ResponseValidationError,
+    TokenValidationError,
     error_from_status,
 )
 from ..models.user import ProfilePicture, UserContext
 from ..tokens.jwt import decode_jwt_header
 from ..transport import AsyncTransport, SyncTransport, extract_correlation_id
+from ..transport.ssrf import require_issuer_origin
 
 
-def _reject_id_token(token: str) -> None:
-    """Prevent accidental use of an ID Token as a Bearer Access Token."""
-    if token.count(".") == 2:
-        with suppress(Exception):
-            header = decode_jwt_header(token)
-            typ = header.get("typ")
-            # Access tokens in Auth have typ="at+jwt"; logout tokens have "logout+jwt";
-            # ID tokens typically have "JWT" (or no typ) and never "at+jwt".
-            if isinstance(typ, str) and typ.lower() == "logout+jwt":
-                raise AuthenticationError("Logout token cannot be used as an access token")
-            if typ is None or (isinstance(typ, str) and typ.upper() == "JWT"):
-                # Peek claims? Better: only reject if explicitly not at+jwt?
-                # Wait: opaque tokens or test JWTs might use JWT; check if nonce in payload?
-                pass
+def _reject_logout_token(token: str) -> None:
+    """Reject tokens explicitly marked for Back-Channel Logout."""
+    if token.count(".") != 2:
+        return
+    try:
+        typ = decode_jwt_header(token).get("typ")
+    except TokenValidationError:
+        return
+    if isinstance(typ, str) and typ.lower() == "logout+jwt":
+        raise AuthenticationError("Logout token cannot be used as an access token")
 
 
 def _parse_userinfo_response(response: httpx.Response, *, issuer: str) -> UserContext:
@@ -66,15 +64,15 @@ def _parse_picture_response(response: httpx.Response) -> ProfilePicture:
             payload = response.json()
         raise error_from_status(response.status_code, payload, correlation_id=corr_id)
     content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-    if content_type not in {"image/webp", "image/svg+xml", "image/png", "image/jpeg"}:
+    if content_type not in {"image/webp", "image/png", "image/jpeg"}:
         raise ResponseValidationError(
-            f"Unexpected avatar Content-Type: {content_type or 'missing'}",
+            "Unexpected avatar Content-Type",
             correlation_id=corr_id,
         )
     return ProfilePicture(
         content=response.content,
         content_type=content_type,
-        cache_control=response.headers.get("Cache-Control", "no-store"),
+        cache_control="no-store",
     )
 
 
@@ -97,11 +95,12 @@ class ProfileService:
     def get_profile(self, access_token: str) -> UserContext:
         if not access_token:
             raise AuthenticationError("Access token is required")
-        _reject_id_token(access_token)
+        _reject_logout_token(access_token)
         discovery = self._discovery.get_discovery()
         endpoint = discovery.get("userinfo_endpoint")
         if not isinstance(endpoint, str):
             raise ConfigurationError("Issuer does not advertise userinfo_endpoint")
+        require_issuer_origin(endpoint, self.config.issuer)
         params = {"client_id": self.config.effective_client_id}
         resp = self._transport.request(
             "GET",
@@ -127,10 +126,14 @@ class ProfileService:
             url = picture_url
             params = None
         elif subject is not None and profile_version is not None:
-            url = f"{self.config.issuer}/oauth/userinfo/picture/{subject}/{profile_version}"
+            url = (
+                f"{self.config.issuer}/oauth/userinfo/picture/"
+                f"{quote(subject, safe='')}/{profile_version}"
+            )
             params = {"client_id": self.config.effective_client_id}
         else:
             raise ConfigurationError("Either picture_url or (subject, profile_version) is required")
+        require_issuer_origin(url, self.config.issuer)
         resp = self._transport.request(
             "GET",
             url,
@@ -169,11 +172,12 @@ class AsyncProfileService:
     async def get_profile(self, access_token: str) -> UserContext:
         if not access_token:
             raise AuthenticationError("Access token is required")
-        _reject_id_token(access_token)
+        _reject_logout_token(access_token)
         discovery = await self._discovery.get_discovery()
         endpoint = discovery.get("userinfo_endpoint")
         if not isinstance(endpoint, str):
             raise ConfigurationError("Issuer does not advertise userinfo_endpoint")
+        require_issuer_origin(endpoint, self.config.issuer)
         params = {"client_id": self.config.effective_client_id}
         resp = await self._transport.request(
             "GET",
@@ -199,10 +203,14 @@ class AsyncProfileService:
             url = picture_url
             params = None
         elif subject is not None and profile_version is not None:
-            url = f"{self.config.issuer}/oauth/userinfo/picture/{subject}/{profile_version}"
+            url = (
+                f"{self.config.issuer}/oauth/userinfo/picture/"
+                f"{quote(subject, safe='')}/{profile_version}"
+            )
             params = {"client_id": self.config.effective_client_id}
         else:
             raise ConfigurationError("Either picture_url or (subject, profile_version) is required")
+        require_issuer_origin(url, self.config.issuer)
         resp = await self._transport.request(
             "GET",
             url,

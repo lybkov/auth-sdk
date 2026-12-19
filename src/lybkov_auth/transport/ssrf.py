@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpcore
+import httpx
 
 from ..config import is_local_url
 from ..exceptions import AuthUnavailableError, ResponseValidationError
@@ -26,6 +27,21 @@ _REQUEST_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar
 )
 _DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
 _DNS_EXECUTOR_LOCK = threading.Lock()
+
+
+def require_issuer_origin(url: str, issuer: str) -> None:
+    """Restrict credential recipients to the configured issuer origin."""
+    try:
+        target = httpx.URL(url)
+        trusted = httpx.URL(issuer)
+    except httpx.InvalidURL:
+        raise ResponseValidationError("Invalid credential recipient URL") from None
+    if (
+        not target.host
+        or target.userinfo
+        or (target.scheme, target.host, target.port) != (trusted.scheme, trusted.host, trusted.port)
+    ):
+        raise ResponseValidationError("Credential recipient must match the issuer origin")
 
 
 def _get_dns_executor() -> concurrent.futures.ThreadPoolExecutor:

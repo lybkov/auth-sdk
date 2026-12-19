@@ -7,7 +7,6 @@ import hmac
 import logging
 import secrets
 import time
-from contextlib import suppress
 from datetime import datetime, timedelta
 
 from ..config import AuthConfig
@@ -191,8 +190,7 @@ class SessionManager:
         session = _build_session(self.config, tokens, resolved_user)
         self._store.create(session)
         _log.info(
-            "session.created subject=%s expires_at=%s",
-            resolved_user.subject,
+            "session.created expires_at=%s",
             session.expires_at.isoformat(),
         )
         return session
@@ -204,7 +202,7 @@ class SessionManager:
             raise SessionNotFoundError("Session not found")
         if session.is_expired():
             self._store.delete(session_id)
-            _log.info("session.deleted reason=expired subject=%s", session.user.subject)
+            _log.info("session.deleted reason=expired")
             raise SessionExpiredError("Session expired")
         return session
 
@@ -376,9 +374,7 @@ class SessionManager:
                     required_roles=required_roles,
                 )
             except AuthenticationError:
-                _log.warning(
-                    "session.deleted reason=post_refresh_401 subject=%s", session.user.subject
-                )
+                _log.warning("session.deleted reason=post_refresh_401")
                 self._store.delete(session.id)
                 raise
 
@@ -396,13 +392,12 @@ class SessionManager:
     def logout_local(self, session_id: str) -> None:
         session = self._store.get(session_id)
         if session is not None:
-            if session.tokens.refresh_token:
-                with suppress(Exception):
-                    self._oauth.revoke_token(
-                        session.tokens.refresh_token, token_type_hint="refresh_token"
-                    )
             self._store.delete(session_id)
-            _log.info("session.deleted reason=logout_local subject=%s", session.user.subject)
+            _log.info("session.deleted reason=logout_local")
+            if session.tokens.refresh_token:
+                self._oauth.revoke_token(
+                    session.tokens.refresh_token, token_type_hint="refresh_token"
+                )
 
     def logout_global(
         self,
@@ -415,7 +410,7 @@ class SessionManager:
         id_token_hint = session.tokens.id_token if session is not None else None
         if session is not None:
             self._store.delete(session_id)
-            _log.info("session.deleted reason=logout_global subject=%s", session.user.subject)
+            _log.info("session.deleted reason=logout_global")
         return self._oauth.build_logout_url(
             id_token_hint=id_token_hint,
             post_logout_redirect_uri=post_logout_redirect_uri,
@@ -463,8 +458,7 @@ class AsyncSessionManager:
         session = _build_session(self.config, tokens, resolved_user)
         await self._store.create(session)
         _log.info(
-            "session.created subject=%s expires_at=%s",
-            resolved_user.subject,
+            "session.created expires_at=%s",
             session.expires_at.isoformat(),
         )
         return session
@@ -476,7 +470,7 @@ class AsyncSessionManager:
             raise SessionNotFoundError("Session not found")
         if session.is_expired():
             await self._store.delete(session_id)
-            _log.info("session.deleted reason=expired subject=%s", session.user.subject)
+            _log.info("session.deleted reason=expired")
             raise SessionExpiredError("Session expired")
         return session
 
@@ -651,9 +645,7 @@ class AsyncSessionManager:
                     required_roles=required_roles,
                 )
             except AuthenticationError:
-                _log.warning(
-                    "session.deleted reason=post_refresh_401 subject=%s", session.user.subject
-                )
+                _log.warning("session.deleted reason=post_refresh_401")
                 await self._store.delete(session.id)
                 raise
 
@@ -671,13 +663,12 @@ class AsyncSessionManager:
     async def logout_local(self, session_id: str) -> None:
         session = await self._store.get(session_id)
         if session is not None:
-            if session.tokens.refresh_token:
-                with suppress(Exception):
-                    await self._oauth.revoke_token(
-                        session.tokens.refresh_token, token_type_hint="refresh_token"
-                    )
             await self._store.delete(session_id)
-            _log.info("session.deleted reason=logout_local subject=%s", session.user.subject)
+            _log.info("session.deleted reason=logout_local")
+            if session.tokens.refresh_token:
+                await self._oauth.revoke_token(
+                    session.tokens.refresh_token, token_type_hint="refresh_token"
+                )
 
     async def logout_global(
         self,
@@ -690,7 +681,7 @@ class AsyncSessionManager:
         id_token_hint = session.tokens.id_token if session is not None else None
         if session is not None:
             await self._store.delete(session_id)
-            _log.info("session.deleted reason=logout_global subject=%s", session.user.subject)
+            _log.info("session.deleted reason=logout_global")
         return await self._oauth.build_logout_url(
             id_token_hint=id_token_hint,
             post_logout_redirect_uri=post_logout_redirect_uri,
