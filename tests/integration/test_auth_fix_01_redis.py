@@ -350,8 +350,10 @@ def test_t13_multiprocess_concurrent_refresh() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("oauth_error", ["invalid_client", "unauthorized_client"])
 async def test_t22_t23_t24_t25_t40_invalid_client_preserves_session_and_no_secrets_in_logs(
     caplog: pytest.LogCaptureFixture,
+    oauth_error: str,
 ) -> None:
     priv_jwk, _ = generate_instance_keypair()
     cfg = _make_config(jwk=priv_jwk)
@@ -379,7 +381,7 @@ async def test_t22_t23_t24_t25_t40_invalid_client_preserves_session_and_no_secre
                 },
             )
         if req.url.path == "/oauth/token":
-            return httpx.Response(401, json={"error": "invalid_client"})
+            return httpx.Response(401, json={"error": oauth_error})
         return httpx.Response(404)
 
     client = AsyncAuthClient(cfg, session_store=store, transport=httpx.MockTransport(handler))

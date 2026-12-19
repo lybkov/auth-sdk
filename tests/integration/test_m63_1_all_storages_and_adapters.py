@@ -203,26 +203,30 @@ async def test_fix05_all_production_storages_real_crash_recovery(tmp_path: Path)
 
     # 2. RedisSessionStore (real crash recovery, NOT just instantiation!)
     r_ns = f"m631r:{uuid4().hex[:8]}:"
-    redis_store = RedisSessionStore(REAL_REDIS_URL, namespace=r_ns, config=_cfg())
+    redis_store = RedisSessionStore(
+        REAL_REDIS_URL, namespace=r_ns, config=_cfg(), encryption_key=b"r" * 32
+    )
     s_redis = _make_expired_session(f"m631-redis-{uuid4().hex[:8]}", current_rt)
     redis_store.create(s_redis)
     _run_subprocess_crash(
         f"from lybkov_auth import RedisSessionStore\n"
-        f"st = RedisSessionStore({REAL_REDIS_URL!r}, namespace={r_ns!r}, config=cfg)",
+        f"st = RedisSessionStore({REAL_REDIS_URL!r}, namespace={r_ns!r}, "
+        "config=cfg, encryption_key=b'r' * 32)",
         s_redis.id,
     )
     current_rt = _verify_recover_and_next_rotate(redis_store, s_redis.id, current_rt)
 
     # 3. PostgreSQLStorage (Sync)
     pg_ns = f"m631pg_{uuid4().hex[:8]}"
-    pg_store = PostgreSQLStorage(REAL_POSTGRES_DSN, namespace=pg_ns)
+    pg_store = PostgreSQLStorage(REAL_POSTGRES_DSN, namespace=pg_ns, encryption_key=b"p" * 32)
     pg_store.migrate()
     try:
         s_pg = _make_expired_session(f"m631-pg-{uuid4().hex[:8]}", current_rt)
         pg_store.create(s_pg)
         _run_subprocess_crash(
             f"from lybkov_auth import PostgreSQLStorage\n"
-            f"st = PostgreSQLStorage({REAL_POSTGRES_DSN!r}, namespace={pg_ns!r})",
+            f"st = PostgreSQLStorage({REAL_POSTGRES_DSN!r}, namespace={pg_ns!r}, "
+            "encryption_key=b'p' * 32)",
             s_pg.id,
         )
         current_rt = _verify_recover_and_next_rotate(pg_store, s_pg.id, current_rt)
@@ -262,7 +266,9 @@ async def test_fix05_all_production_storages_real_crash_recovery(tmp_path: Path)
 
     # 6. AsyncPostgreSQLStorage (Async)
     apg_ns = f"m631apg_{uuid4().hex[:8]}"
-    apg_store = AsyncPostgreSQLStorage(REAL_POSTGRES_DSN, namespace=apg_ns)
+    apg_store = AsyncPostgreSQLStorage(
+        REAL_POSTGRES_DSN, namespace=apg_ns, encryption_key=b"a" * 32
+    )
     await apg_store.migrate()
     try:
         s_apg = _make_expired_session(f"m631-apg-{uuid4().hex[:8]}", current_rt)
@@ -289,7 +295,9 @@ async def run():
         refresh_lock_ttl_seconds=0.8,
         refresh_lock_wait_seconds=3.0,
     )
-    st = AsyncPostgreSQLStorage({REAL_POSTGRES_DSN!r}, namespace={apg_ns!r})
+    st = AsyncPostgreSQLStorage(
+        {REAL_POSTGRES_DSN!r}, namespace={apg_ns!r}, encryption_key=b"a" * 32
+    )
     async with AsyncAuthClient(cfg, session_store=st) as auth:
         orig_refresh = auth.oauth.refresh_tokens
         async def refresh_then_crash(*args, **kwargs):
@@ -513,7 +521,7 @@ async def test_fix07_fastapi_django_drf_and_backward_compat_real_auth(tmp_path: 
 
     cfg = _cfg(timeout=1.5)
     apg_ns = f"m631adp_{uuid4().hex[:8]}"
-    store = AsyncPostgreSQLStorage(REAL_POSTGRES_DSN, namespace=apg_ns)
+    store = AsyncPostgreSQLStorage(REAL_POSTGRES_DSN, namespace=apg_ns, encryption_key=b"a" * 32)
     await store.migrate()
     sess = _make_expired_session(f"m631-adp-{uuid4().hex[:8]}", REAL_REFRESH_TOKEN_ADAPTERS)
     await store.create(sess)
@@ -566,7 +574,7 @@ async def test_fix07_fastapi_django_drf_and_backward_compat_real_auth(tmp_path: 
 
     # Discovery metadata contract 1.4 / 1.0 check
     disc = httpx.get(f"{REAL_AUTH_ISSUER}/.well-known/openid-configuration", timeout=5.0).json()
-    assert disc["auth_integration_contract_version"] == "1.4"
+    assert disc["auth_integration_contract_version"] == "1.6"
     assert disc["refresh_recovery_supported"] is True
     assert disc["refresh_recovery_version"] == "1.0"
 

@@ -58,7 +58,7 @@ def test_m63_real_auth_discovery_and_crash_recovery(tmp_path: Path) -> None:
     disc = httpx.get(f"{REAL_AUTH_ISSUER}/.well-known/openid-configuration", timeout=5.0)
     assert disc.status_code == 200
     djson = disc.json()
-    assert djson["auth_integration_contract_version"] == "1.4"
+    assert djson["auth_integration_contract_version"] == "1.6"
     assert djson["refresh_recovery_supported"] is True
     assert djson["refresh_recovery_version"] == "1.0"
 
@@ -168,9 +168,11 @@ def test_m63_real_auth_redis_and_postgres_recovery() -> None:
         refresh_lock_ttl_seconds=2.0,
         refresh_lock_wait_seconds=4.0,
     )
-    r_store = RedisSessionStore(REAL_REDIS_URL, config=cfg)
+    r_store = RedisSessionStore(REAL_REDIS_URL, config=cfg, encryption_key=b"0" * 32)
     assert r_store.supports_durable_refresh_recovery is True
-    pg_store = PostgreSQLStorage(REAL_POSTGRES_DSN, namespace=f"m63_{uuid4().hex[:8]}")
+    pg_store = PostgreSQLStorage(
+        REAL_POSTGRES_DSN, namespace=f"m63_{uuid4().hex[:8]}", encryption_key=b"0" * 32
+    )
     assert pg_store.supports_durable_refresh_recovery is True
     pg_store.migrate()
     try:
