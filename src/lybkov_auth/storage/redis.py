@@ -299,21 +299,9 @@ def derive_aead(
     config: AuthConfig | None,
     encryption_key: SecretValue | bytes | None,
 ) -> AESGCM:
-    secret_bytes: bytes | None = None
-    if encryption_key is not None:
-        if isinstance(encryption_key, SecretValue):
-            secret_bytes = encryption_key.get_secret_value().encode("utf-8")
-        elif isinstance(encryption_key, bytes) and encryption_key:
-            secret_bytes = encryption_key
-    elif config is not None and config.client_secret is not None:
-        secret_bytes = (
-            f"{config.issuer}|{config.effective_client_id}|"
-            f"{config.client_secret.get_secret_value()}"
-        ).encode()
-    if not secret_bytes:
-        raise ConfigurationError("RedisSessionStore requires encryption_key or client_secret")
-    key = hashlib.sha256(secret_bytes).digest()
-    return AESGCM(key)
+    # Retain the explicit-key wire format without deriving keys from OAuth secrets.
+    key = require_storage_key(encryption_key)
+    return AESGCM(hashlib.sha256(key).digest())
 
 
 def _encrypt_session(aead: AESGCM, session: LocalSession) -> str:

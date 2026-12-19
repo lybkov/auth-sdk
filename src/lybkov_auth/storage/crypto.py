@@ -26,6 +26,15 @@ def require_storage_key(key: SecretValue | bytes | None) -> bytes:
     return key
 
 
+def generate_storage_key() -> SecretValue:
+    """Generate an independent 256-bit key for storage in a secret manager.
+
+    Callers must persist the result separately from encrypted data. The SDK
+    never installs or saves this key automatically.
+    """
+    return SecretValue(base64.b64encode(os.urandom(32)).decode("ascii"))
+
+
 class StorageCipher:
     """Optional AES-256-GCM cipher for credentials and session payloads at rest."""
 
