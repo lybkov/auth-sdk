@@ -77,3 +77,21 @@ Namespace и отдельные ключи не заменяют права до
 issuer/application/purpose/record в AAD и защита конфликтов namespace в этом
 изменении не реализованы. До завершения этапа не считайте общую БД изолированной
 согласно всем требованиям F63–F86.
+
+## Redis deletion (0.5.3)
+
+Sync and async stores remove `sess`, `rot`, and only the deleted session's members
+from `sid`/`sub` in one Lua operation. Other members and their TTLs remain intact;
+Redis removes an empty set automatically. The script compares the encrypted record
+read before deletion and retries a concurrent update, at most 16 times. An invalid
+index type is rejected before any mutation. An unreadable encrypted record raises
+`StateError` and is preserved.
+
+When `sess` is already missing, namespace-scoped `SCAN` finds candidate indexes;
+the final removal is atomic and still checks that no session appeared meanwhile.
+This path can cost proportionally to the number of indexes in that namespace.
+No wire-format or key derivation changes are introduced by this deletion fix.
+
+Refresh lease expiry fences the former owner. Takeover preserves `operation_id`,
+so Refresh Recovery can retrieve an already rotated result after process failure.
+Lease expiry is not a reason to delete the user session. Token TTL is unchanged.

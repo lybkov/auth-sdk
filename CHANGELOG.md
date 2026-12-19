@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.3 (2026-12-20)
+
+- Atomically remove Redis sessions, rotations and sid/sub references with version fencing; preserve other sessions and index TTLs.
+- Clean stale references for missing sessions within the configured namespace.
+- Bound deletion retries and reject malformed indexes before mutating data.
+- Verify rotation takeover after a 30-second lease while preserving recovery operation identity.
 
 - Restrict credential-bearing requests to the Auth issuer origin.
 - Preserve validated permissions, roles and scopes when merging profiles.

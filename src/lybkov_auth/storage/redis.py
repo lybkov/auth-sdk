@@ -67,7 +67,20 @@ return 1
 """
 
 _LUA_DELETE = """
+local raw = redis.call('GET', KEYS[1])
+if (raw or '') ~= ARGV[1] then
+  return 0
+end
+for i = 3, #KEYS do
+  local kind = redis.call('TYPE', KEYS[i])['ok']
+  if kind ~= 'none' and kind ~= 'set' then
+    return -1
+  end
+end
 redis.call('DEL', KEYS[1], KEYS[2])
+for i = 3, #KEYS do
+  redis.call('SREM', KEYS[i], ARGV[2])
+end
 return 1
 """
 
@@ -395,6 +408,31 @@ class _RedisKeyspace:
         return f"{self.base}:delrcpt:{request_id}"
 
 
+def _index_patterns(base: str) -> tuple[str, str]:
+    for char in "\\*?[]":
+        base = base.replace(char, "\\" + char)
+    return f"{base}:sub:*", f"{base}:sid:*"
+
+
+def _deletion_keys(
+    aead: AESGCM,
+    keys: _RedisKeyspace,
+    session_id: str,
+    raw: str | None,
+) -> tuple[str, ...]:
+    result: tuple[str, ...] = (keys.sess(session_id), keys.rot(session_id))
+    if raw is None:
+        return result
+    session = _decrypt_session(aead, session_id, raw)
+    if session is None:
+        raise StateError("Cannot remove indexes of an unreadable session")
+    if session.user.subject:
+        result += (keys.sub(session.user.subject),)
+    if session.user.session_id:
+        result += (keys.sid(session.user.session_id),)
+    return result
+
+
 class RedisSessionStore:
     """Synchronous AEAD-encrypted Redis session store with atomic Lua rotation."""
 
@@ -470,9 +508,26 @@ class RedisSessionStore:
         return int(res) == 1
 
     def delete(self, session_id: str) -> None:
-        self._client.execute(
-            "EVAL", _LUA_DELETE, 2, self._keys.sess(session_id), self._keys.rot(session_id)
-        )
+        for _ in range(16):
+            raw = _decode_str(self._client.execute("GET", self._keys.sess(session_id)))
+            keys = _deletion_keys(self._aead, self._keys, session_id, raw)
+            if raw is None:
+                for pattern in _index_patterns(self._keys.base):
+                    cursor = 0
+                    while True:
+                        reply = self._client.execute("SCAN", cursor, "MATCH", pattern, "COUNT", 100)
+                        cursor = int(reply[0])
+                        keys += tuple(str(_decode_str(key)) for key in reply[1])
+                        if cursor == 0:
+                            break
+            result = int(
+                self._client.execute("EVAL", _LUA_DELETE, len(keys), *keys, raw or "", session_id)
+            )
+            if result == 1:
+                return
+            if result < 0:
+                raise StateError("Session index has an invalid type")
+        raise StateError("Concurrent session updates prevented deletion")
 
     def revoke_matching(self, subject: str | None, sid: str | None) -> int:
         if subject and sid:
@@ -644,9 +699,30 @@ class AsyncRedisSessionStore:
         return int(res) == 1
 
     async def delete(self, session_id: str) -> None:
-        await self._client.execute(
-            "EVAL", _LUA_DELETE, 2, self._keys.sess(session_id), self._keys.rot(session_id)
-        )
+        for _ in range(16):
+            raw = _decode_str(await self._client.execute("GET", self._keys.sess(session_id)))
+            keys = _deletion_keys(self._aead, self._keys, session_id, raw)
+            if raw is None:
+                for pattern in _index_patterns(self._keys.base):
+                    cursor = 0
+                    while True:
+                        reply = await self._client.execute(
+                            "SCAN", cursor, "MATCH", pattern, "COUNT", 100
+                        )
+                        cursor = int(reply[0])
+                        keys += tuple(str(_decode_str(key)) for key in reply[1])
+                        if cursor == 0:
+                            break
+            result = int(
+                await self._client.execute(
+                    "EVAL", _LUA_DELETE, len(keys), *keys, raw or "", session_id
+                )
+            )
+            if result == 1:
+                return
+            if result < 0:
+                raise StateError("Session index has an invalid type")
+        raise StateError("Concurrent session updates prevented deletion")
 
     async def revoke_matching(self, subject: str | None, sid: str | None) -> int:
         if subject and sid:
