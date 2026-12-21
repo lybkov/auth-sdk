@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.4 (2026-12-21)
+
+- Exported `error_payload`, `error_to_http_status`, `validate_prompt`, and `validate_return_url` from the top-level `lybkov_auth` public API.
+- Synchronized `_version.py` (`__version__`) and `AuthConfig.user_agent` with package version `0.5.4`.
+
 ## 0.5.3 (2026-12-20)
 
 - Atomically remove Redis sessions, rotations and sid/sub references with version fencing; preserve other sessions and index TTLs.

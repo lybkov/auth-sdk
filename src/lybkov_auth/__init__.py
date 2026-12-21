@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from ._version import __version__
-from .adapters._bff import user_menu_dict, user_profile_dict
+from .adapters._bff import (
+    error_payload,
+    error_to_http_status,
+    user_menu_dict,
+    user_profile_dict,
+    validate_prompt,
+    validate_return_url,
+)
 from .async_client import AsyncAuthClient
 from .client import AuthClient
 from .config import PRODUCTION_ISSUER, AuthConfig, SecretValue
@@ -277,6 +284,8 @@ __all__ = [
     "build_manifest_from_config",
     "check_contract_compatibility",
     "compute_registration_request_hash",
+    "error_payload",
+    "error_to_http_status",
     "generate_instance_keypair",
     "jwk_thumbprint",
     "load_manifest_file",
@@ -287,4 +296,6 @@ __all__ = [
     "sign_pop_assertion",
     "user_menu_dict",
     "user_profile_dict",
+    "validate_prompt",
+    "validate_return_url",
 ]
