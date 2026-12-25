@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+import ssl
 import time
 from collections.abc import Mapping
 from contextlib import suppress
@@ -21,6 +23,30 @@ from .ssrf import (
 )
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
+
+
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    raw = response.headers.get("Retry-After")
+    if not raw:
+        return None
+    with suppress(ValueError):
+        value = float(raw.strip())
+        if value >= 0:
+            return value
+    return None
+
+
+def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLError):
+            return ("tls_error", "TLS handshake failed")
+        if isinstance(cur, socket.gaierror):
+            return ("dns_error", "DNS resolution failed")
+        cur = cur.__cause__ or cur.__context__
+    return ("network_error", "transport failed")
 
 
 def extract_correlation_id(response: httpx.Response) -> str | None:
@@ -132,6 +158,9 @@ class SyncTransport:
         max_bytes: int | None = None,
         idempotent: bool = False,
         retries: int = 1,
+        retry_delay: float | None = None,
+        respect_retry_after: bool = False,
+        attempt_timeout: float | None = None,
         headers: Mapping[str, str] | None = None,
         params: Mapping[str, Any] | None = None,
         data: Mapping[str, Any] | None = None,
@@ -153,6 +182,7 @@ class SyncTransport:
         )
         limit = max_bytes if max_bytes is not None else self.config.max_response_bytes
         attempts = (1 + max(0, retries)) if idempotent else 1
+        base_delay = 0.05 if retry_delay is None else max(0.0, retry_delay)
         last_exc: Exception | None = None
 
         dl_token = set_request_deadline(deadline)
@@ -160,8 +190,14 @@ class SyncTransport:
             for attempt in range(attempts):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise AuthUnavailableError(f"{context} request exceeded overall deadline")
-                req_timeout = _build_timeout(self.config, remaining)
+                    raise AuthUnavailableError(
+                        f"{context} request exceeded overall deadline",
+                        reason="timeout",
+                    )
+                per_attempt = (
+                    min(remaining, attempt_timeout) if attempt_timeout is not None else remaining
+                )
+                req_timeout = _build_timeout(self.config, per_attempt)
                 try:
                     with self._client.stream(
                         method,
@@ -179,7 +215,8 @@ class SyncTransport:
                         for chunk in response.iter_bytes():
                             if time.monotonic() > deadline:
                                 raise AuthUnavailableError(
-                                    f"{context} response exceeded overall deadline"
+                                    f"{context} response exceeded overall deadline",
+                                    reason="timeout",
                                 )
                             decoded_total += len(chunk)
                             if decoded_total > limit or response.num_bytes_downloaded > limit:
@@ -193,23 +230,44 @@ class SyncTransport:
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     if attempt + 1 < attempts and time.monotonic() < deadline:
-                        time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+                        delay = min(
+                            base_delay * (attempt + 1), max(0.0, deadline - time.monotonic())
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
                         continue
-                    raise AuthUnavailableError(f"{context} request timed out") from None
+                    raise AuthUnavailableError(
+                        f"{context} request timed out",
+                        reason="timeout",
+                    ) from None
                 except httpx.TransportError as exc:
                     last_exc = exc
                     if attempt + 1 < attempts and time.monotonic() < deadline:
-                        time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+                        delay = min(
+                            base_delay * (attempt + 1), max(0.0, deadline - time.monotonic())
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
                         continue
-                    raise AuthUnavailableError(f"{context} transport failed") from None
+                    reason, detail = _classify_transport_error(exc)
+                    raise AuthUnavailableError(f"{context} {detail}", reason=reason) from None
 
-                if (
-                    materialized.status_code in _RETRYABLE_STATUSES
-                    and attempt + 1 < attempts
-                    and time.monotonic() < deadline
-                ):
-                    time.sleep(min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic())))
-                    continue
+                if attempt + 1 < attempts and time.monotonic() < deadline:
+                    remaining_after = deadline - time.monotonic()
+                    if materialized.status_code in _RETRYABLE_STATUSES:
+                        delay = min(base_delay * (attempt + 1), max(0.0, remaining_after))
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    if respect_retry_after and materialized.status_code == 429:
+                        retry_after = _parse_retry_after(materialized)
+                        wait_for = (
+                            base_delay * (attempt + 1) if retry_after is None else retry_after
+                        )
+                        if wait_for <= remaining_after:
+                            if wait_for > 0:
+                                time.sleep(wait_for)
+                            continue
 
                 return materialized
 
@@ -280,6 +338,9 @@ class AsyncTransport:
         max_bytes: int | None = None,
         idempotent: bool = False,
         retries: int = 1,
+        retry_delay: float | None = None,
+        respect_retry_after: bool = False,
+        attempt_timeout: float | None = None,
         headers: Mapping[str, str] | None = None,
         params: Mapping[str, Any] | None = None,
         data: Mapping[str, Any] | None = None,
@@ -301,15 +362,22 @@ class AsyncTransport:
         )
         limit = max_bytes if max_bytes is not None else self.config.max_response_bytes
         attempts = (1 + max(0, retries)) if idempotent else 1
+        base_delay = 0.05 if retry_delay is None else max(0.0, retry_delay)
         last_exc: Exception | None = None
 
         for attempt in range(attempts):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise AuthUnavailableError(f"{context} request exceeded overall deadline")
-            req_timeout = _build_timeout(self.config, remaining)
+                raise AuthUnavailableError(
+                    f"{context} request exceeded overall deadline",
+                    reason="timeout",
+                )
+            per_attempt = (
+                min(remaining, attempt_timeout) if attempt_timeout is not None else remaining
+            )
+            req_timeout = _build_timeout(self.config, per_attempt)
             try:
-                async with asyncio.timeout(remaining):
+                async with asyncio.timeout(per_attempt):
                     async with self._client.stream(
                         method,
                         url,
@@ -336,29 +404,38 @@ class AsyncTransport:
             except (TimeoutError, httpx.TimeoutException) as exc:
                 last_exc = exc
                 if attempt + 1 < attempts and time.monotonic() < deadline:
-                    await asyncio.sleep(
-                        min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic()))
-                    )
+                    delay = min(base_delay * (attempt + 1), max(0.0, deadline - time.monotonic()))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
                     continue
-                raise AuthUnavailableError(f"{context} request timed out") from None
+                raise AuthUnavailableError(
+                    f"{context} request timed out",
+                    reason="timeout",
+                ) from None
             except httpx.TransportError as exc:
                 last_exc = exc
                 if attempt + 1 < attempts and time.monotonic() < deadline:
-                    await asyncio.sleep(
-                        min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic()))
-                    )
+                    delay = min(base_delay * (attempt + 1), max(0.0, deadline - time.monotonic()))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
                     continue
-                raise AuthUnavailableError(f"{context} transport failed") from None
+                reason, detail = _classify_transport_error(exc)
+                raise AuthUnavailableError(f"{context} {detail}", reason=reason) from None
 
-            if (
-                materialized.status_code in _RETRYABLE_STATUSES
-                and attempt + 1 < attempts
-                and time.monotonic() < deadline
-            ):
-                await asyncio.sleep(
-                    min(0.05 * (attempt + 1), max(0.0, deadline - time.monotonic()))
-                )
-                continue
+            if attempt + 1 < attempts and time.monotonic() < deadline:
+                remaining_after = deadline - time.monotonic()
+                if materialized.status_code in _RETRYABLE_STATUSES:
+                    delay = min(base_delay * (attempt + 1), max(0.0, remaining_after))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                if respect_retry_after and materialized.status_code == 429:
+                    retry_after = _parse_retry_after(materialized)
+                    wait_for = base_delay * (attempt + 1) if retry_after is None else retry_after
+                    if wait_for <= remaining_after:
+                        if wait_for > 0:
+                            await asyncio.sleep(wait_for)
+                        continue
 
             return materialized
 

@@ -45,7 +45,7 @@ def test_config_redacts_secret_and_validates_https() -> None:
             issuer=PRODUCTION_ISSUER,
             client_id="app-1",
             client_secret=SecretValue("s"),
-            access_timeout=2.0,  # exceeds 1.5s fail-closed limit
+            access_timeout=35.0,  # exceeds 30.0s limit
         )
 
 

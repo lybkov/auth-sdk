@@ -51,6 +51,7 @@ class AuthError(Exception):
         status_code: int | None = None,
         correlation_id: str | None = None,
         retry_after: float | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(redact_secrets(message))
         if code is not None:
@@ -59,6 +60,7 @@ class AuthError(Exception):
             self.status_code = status_code
         self.correlation_id = correlation_id
         self.retry_after = retry_after
+        self.reason = reason
 
 
 # Alias for migration/backwards-readability
@@ -287,6 +289,7 @@ def error_from_status(
             "Auth is unavailable",
             code=code or "service_unavailable",
             correlation_id=correlation_id,
+            reason=f"upstream_{status_code}",
         )
     return AuthUnavailableError(
         f"Unexpected Auth response (HTTP {status_code})",

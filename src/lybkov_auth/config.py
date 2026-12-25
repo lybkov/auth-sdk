@@ -107,7 +107,10 @@ class AuthConfig:
     diagnostics_enabled: bool = True
     diagnostics_interval: float = 300.0
     timeout: float = 5.0
-    access_timeout: float = 1.5
+    access_timeout: float = 3.0
+    access_operation_timeout: float = 8.0
+    access_retries: int = 1
+    access_retry_delay_seconds: float = 0.3
     proxy: str | None = None
     trust_proxy: bool = False
     verify_tls: bool = True
@@ -208,7 +211,8 @@ class AuthConfig:
 
         for value, name, maximum in (
             (self.timeout, "timeout", 30.0),
-            (self.access_timeout, "access_timeout", 1.5),
+            (self.access_timeout, "access_timeout", 30.0),
+            (self.access_operation_timeout, "access_operation_timeout", 60.0),
             (self.connect_timeout, "connect_timeout", 30.0),
             (self.read_timeout, "read_timeout", 30.0),
             (self.write_timeout, "write_timeout", 30.0),
@@ -221,6 +225,13 @@ class AuthConfig:
         ):
             if not 0 < value <= maximum:
                 raise ConfigurationError(f"{name} must be in (0, {maximum}]")
+
+        if self.access_operation_timeout < self.access_timeout:
+            raise ConfigurationError("access_operation_timeout must be >= access_timeout")
+        if not 0 <= self.access_retries <= 5:
+            raise ConfigurationError("access_retries must be in [0, 5]")
+        if not 0.0 <= self.access_retry_delay_seconds <= 10.0:
+            raise ConfigurationError("access_retry_delay_seconds must be in [0.0, 10.0]")
 
         if self.diagnostics_interval < 30.0:
             raise ConfigurationError("diagnostics_interval must be >= 30.0 seconds")
@@ -298,6 +309,9 @@ class AuthConfig:
         diag_enabled_raw = optional("DIAGNOSTICS_ENABLED")
         timeout_raw = optional("TIMEOUT")
         access_timeout_raw = optional("ACCESS_TIMEOUT")
+        access_op_timeout_raw = optional("ACCESS_OPERATION_TIMEOUT")
+        access_retries_raw = optional("ACCESS_RETRIES")
+        access_retry_delay_raw = optional("ACCESS_RETRY_DELAY_SECONDS")
         diag_interval_raw = optional("DIAGNOSTICS_INTERVAL")
         client_type_raw = optional("CLIENT_TYPE") or "confidential"
         auth_method_raw = optional("TOKEN_ENDPOINT_AUTH_METHOD") or (
@@ -329,7 +343,12 @@ class AuthConfig:
             diagnostics_enabled=_bool(diag_enabled_raw) if diag_enabled_raw else True,
             diagnostics_interval=float(diag_interval_raw) if diag_interval_raw else 300.0,
             timeout=float(timeout_raw) if timeout_raw else 5.0,
-            access_timeout=float(access_timeout_raw) if access_timeout_raw else 1.5,
+            access_timeout=float(access_timeout_raw) if access_timeout_raw else 3.0,
+            access_operation_timeout=float(access_op_timeout_raw) if access_op_timeout_raw else 8.0,
+            access_retries=int(access_retries_raw) if access_retries_raw else 1,
+            access_retry_delay_seconds=(
+                float(access_retry_delay_raw) if access_retry_delay_raw else 0.3
+            ),
             proxy=optional("PROXY"),
             trust_proxy=_bool(optional("TRUST_PROXY") or "false"),
             verify_tls=_bool(verify_tls_raw) if verify_tls_raw else True,

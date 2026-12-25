@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import threading
 from contextlib import suppress
 from typing import Any
 
@@ -10,7 +13,6 @@ import httpx
 from ..config import AuthConfig, SecretValue
 from ..exceptions import (
     AuthenticationError,
-    AuthUnavailableError,
     ConfigurationError,
     PermissionDeniedError,
     ResponseValidationError,
@@ -52,12 +54,44 @@ def _build_payload(
     return payload
 
 
+def _single_flight_key(
+    config: AuthConfig,
+    token: str,
+    token_type_hint: str | None,
+    required_scopes: tuple[str, ...],
+    required_permissions: tuple[str, ...],
+) -> tuple[str, str, str, str | None, tuple[str, ...], tuple[str, ...]]:
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return (
+        config.issuer,
+        config.effective_client_id,
+        token_digest,
+        token_type_hint,
+        tuple(required_scopes),
+        tuple(required_permissions),
+    )
+
+
 def _parse_decision(response: httpx.Response, *, issuer: str) -> AccessDecision:
     corr_id = extract_correlation_id(response)
     if response.status_code != 200:
         payload: Any = None
         with suppress(ValueError):
             payload = response.json()
+        if (
+            response.status_code == 429
+            and isinstance(payload, dict)
+            and "retry_after" not in payload
+        ):
+            raw_ra = response.headers.get("Retry-After")
+            if raw_ra:
+                with suppress(ValueError):
+                    payload["retry_after"] = float(raw_ra.strip())
+        elif response.status_code == 429 and payload is None:
+            raw_ra = response.headers.get("Retry-After")
+            if raw_ra:
+                with suppress(ValueError):
+                    payload = {"retry_after": float(raw_ra.strip())}
         # 429 and 5xx must fail closed with 503/429
         raise error_from_status(response.status_code, payload, correlation_id=corr_id)
     try:
@@ -110,12 +144,21 @@ def _enforce_decision(
     return decision
 
 
+class _SyncFlight:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.decision: AccessDecision | None = None
+        self.error: BaseException | None = None
+
+
 class AccessValidator:
     """Synchronous fail-closed online access validator."""
 
     def __init__(self, config: AuthConfig, transport: SyncTransport) -> None:
         self.config = config
         self._transport = transport
+        self._lock = threading.Lock()
+        self._inflight: dict[tuple[Any, ...], _SyncFlight] = {}
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
@@ -130,6 +173,26 @@ class AccessValidator:
     ) -> AccessDecision:
         auth = _basic_auth(self.config)
         payload = _build_payload(token, token_type_hint, required_scopes, required_permissions)
+        key = _single_flight_key(
+            self.config, token, token_type_hint, required_scopes, required_permissions
+        )
+        with self._lock:
+            existing = self._inflight.get(key)
+            if existing is None:
+                flight = _SyncFlight()
+                self._inflight[key] = flight
+                is_leader = True
+            else:
+                flight = existing
+                is_leader = False
+
+        if not is_leader:
+            flight.event.wait()
+            if flight.error is not None:
+                raise flight.error
+            assert flight.decision is not None
+            return flight.decision
+
         try:
             response = self._transport.request(
                 "POST",
@@ -137,12 +200,23 @@ class AccessValidator:
                 context="Access validation",
                 json=payload,
                 auth=auth,
-                timeout=self.config.access_timeout,
-                idempotent=False,
+                timeout=self.config.access_operation_timeout,
+                attempt_timeout=self.config.access_timeout,
+                idempotent=True,
+                retries=self.config.access_retries,
+                retry_delay=self.config.access_retry_delay_seconds,
+                respect_retry_after=True,
             )
-        except AuthUnavailableError:
+            decision = _parse_decision(response, issuer=self.config.issuer)
+            flight.decision = decision
+            return decision
+        except BaseException as exc:
+            flight.error = exc
             raise
-        return _parse_decision(response, issuer=self.config.issuer)
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+            flight.event.set()
 
     def require(
         self,
@@ -174,6 +248,7 @@ class AsyncAccessValidator:
     def __init__(self, config: AuthConfig, transport: AsyncTransport) -> None:
         self.config = config
         self._transport = transport
+        self._inflight: dict[tuple[Any, ...], asyncio.Future[AccessDecision]] = {}
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
@@ -188,16 +263,40 @@ class AsyncAccessValidator:
     ) -> AccessDecision:
         auth = _basic_auth(self.config)
         payload = _build_payload(token, token_type_hint, required_scopes, required_permissions)
-        response = await self._transport.request(
-            "POST",
-            self.config.access_url,
-            context="Access validation",
-            json=payload,
-            auth=auth,
-            timeout=self.config.access_timeout,
-            idempotent=False,
+        key = _single_flight_key(
+            self.config, token, token_type_hint, required_scopes, required_permissions
         )
-        return _parse_decision(response, issuer=self.config.issuer)
+        existing = self._inflight.get(key)
+        if existing is not None:
+            return await asyncio.shield(existing)
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[AccessDecision] = loop.create_future()
+        self._inflight[key] = future
+        try:
+            response = await self._transport.request(
+                "POST",
+                self.config.access_url,
+                context="Access validation",
+                json=payload,
+                auth=auth,
+                timeout=self.config.access_operation_timeout,
+                attempt_timeout=self.config.access_timeout,
+                idempotent=True,
+                retries=self.config.access_retries,
+                retry_delay=self.config.access_retry_delay_seconds,
+                respect_retry_after=True,
+            )
+            decision = _parse_decision(response, issuer=self.config.issuer)
+            if not future.done():
+                future.set_result(decision)
+            return decision
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+            raise
+        finally:
+            self._inflight.pop(key, None)
 
     async def require(
         self,
