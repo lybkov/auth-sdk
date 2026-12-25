@@ -196,3 +196,45 @@ async def test_transport_error_reason_classification(
         assert exc_info.value.reason == expected_reason
     finally:
         await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_single_flight_high_concurrency_isolation_and_cancellation() -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.04)
+        return httpx.Response(200, content=_ok_payload())
+
+    cfg = _make_config(access_retries=0)
+    transport = AsyncTransport(cfg, transport=httpx.MockTransport(handler))
+    validator = AsyncAccessValidator(cfg, transport)
+    try:
+        # T04 + T05: 20 concurrent calls across 2 tokens and 2 permission sets -> 3 upstream calls
+        tasks = [
+            *[validator.validate("tok-a", required_permissions=("read",)) for _ in range(10)],
+            *[validator.validate("tok-a", required_permissions=("write",)) for _ in range(5)],
+            *[validator.validate("tok-b", required_permissions=("read",)) for _ in range(5)],
+        ]
+        results = await asyncio.gather(*tasks)
+        assert all(r.active for r in results)
+        assert calls == 3
+        assert len(validator._inflight) == 0
+
+        # T06: leader cancellation frees _inflight and does not hang/leak
+        leader = asyncio.create_task(validator.validate("tok-cancel"))
+        await asyncio.sleep(0.005)
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+        assert len(validator._inflight) == 0
+
+        # Subsequent call succeeds cleanly
+        res = await validator.validate("tok-cancel")
+        assert res.active is True
+        assert calls == 5
+    finally:
+        await transport.aclose()
+

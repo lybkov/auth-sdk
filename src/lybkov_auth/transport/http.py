@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import socket
 import ssl
 import time
@@ -23,6 +24,14 @@ from .ssrf import (
 )
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
+
+
+def _jittered_delay(base_delay: float, attempt: int, remaining: float) -> float:
+    raw = base_delay * (attempt + 1)
+    if raw <= 0 or remaining <= 0:
+        return 0.0
+    jittered = raw * random.uniform(0.75, 1.25)  # noqa: S311
+    return min(jittered, remaining)
 
 
 def _parse_retry_after(response: httpx.Response) -> float | None:
@@ -230,8 +239,8 @@ class SyncTransport:
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     if attempt + 1 < attempts and time.monotonic() < deadline:
-                        delay = min(
-                            base_delay * (attempt + 1), max(0.0, deadline - time.monotonic())
+                        delay = _jittered_delay(
+                            base_delay, attempt, max(0.0, deadline - time.monotonic())
                         )
                         if delay > 0:
                             time.sleep(delay)
@@ -243,8 +252,8 @@ class SyncTransport:
                 except httpx.TransportError as exc:
                     last_exc = exc
                     if attempt + 1 < attempts and time.monotonic() < deadline:
-                        delay = min(
-                            base_delay * (attempt + 1), max(0.0, deadline - time.monotonic())
+                        delay = _jittered_delay(
+                            base_delay, attempt, max(0.0, deadline - time.monotonic())
                         )
                         if delay > 0:
                             time.sleep(delay)
@@ -255,14 +264,16 @@ class SyncTransport:
                 if attempt + 1 < attempts and time.monotonic() < deadline:
                     remaining_after = deadline - time.monotonic()
                     if materialized.status_code in _RETRYABLE_STATUSES:
-                        delay = min(base_delay * (attempt + 1), max(0.0, remaining_after))
+                        delay = _jittered_delay(base_delay, attempt, max(0.0, remaining_after))
                         if delay > 0:
                             time.sleep(delay)
                         continue
                     if respect_retry_after and materialized.status_code == 429:
                         retry_after = _parse_retry_after(materialized)
                         wait_for = (
-                            base_delay * (attempt + 1) if retry_after is None else retry_after
+                            _jittered_delay(base_delay, attempt, max(0.0, remaining_after))
+                            if retry_after is None
+                            else retry_after
                         )
                         if wait_for <= remaining_after:
                             if wait_for > 0:
@@ -404,7 +415,9 @@ class AsyncTransport:
             except (TimeoutError, httpx.TimeoutException) as exc:
                 last_exc = exc
                 if attempt + 1 < attempts and time.monotonic() < deadline:
-                    delay = min(base_delay * (attempt + 1), max(0.0, deadline - time.monotonic()))
+                    delay = _jittered_delay(
+                        base_delay, attempt, max(0.0, deadline - time.monotonic())
+                    )
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
@@ -415,7 +428,9 @@ class AsyncTransport:
             except httpx.TransportError as exc:
                 last_exc = exc
                 if attempt + 1 < attempts and time.monotonic() < deadline:
-                    delay = min(base_delay * (attempt + 1), max(0.0, deadline - time.monotonic()))
+                    delay = _jittered_delay(
+                        base_delay, attempt, max(0.0, deadline - time.monotonic())
+                    )
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
@@ -425,13 +440,17 @@ class AsyncTransport:
             if attempt + 1 < attempts and time.monotonic() < deadline:
                 remaining_after = deadline - time.monotonic()
                 if materialized.status_code in _RETRYABLE_STATUSES:
-                    delay = min(base_delay * (attempt + 1), max(0.0, remaining_after))
+                    delay = _jittered_delay(base_delay, attempt, max(0.0, remaining_after))
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
                 if respect_retry_after and materialized.status_code == 429:
                     retry_after = _parse_retry_after(materialized)
-                    wait_for = base_delay * (attempt + 1) if retry_after is None else retry_after
+                    wait_for = (
+                        _jittered_delay(base_delay, attempt, max(0.0, remaining_after))
+                        if retry_after is None
+                        else retry_after
+                    )
                     if wait_for <= remaining_after:
                         if wait_for > 0:
                             await asyncio.sleep(wait_for)
