@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from ._version import __version__
-from .exceptions import ConfigurationError
+from .exceptions import ClientConfigurationError, ConfigurationError, RegistrationPendingError
 
 PRODUCTION_ISSUER = "https://auth.lybkov.ru"
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -274,6 +274,33 @@ class AuthConfig:
 
         if not self._allowed_algorithms or any(alg != "RS256" for alg in self._allowed_algorithms):
             raise ConfigurationError("only RS256 ID/logout/deletion token signatures are supported")
+
+    @property
+    def has_valid_client_id(self) -> bool:
+        return bool(
+            self.client_id
+            and self.client_id.strip()
+            and self.client_id.strip().lower() != "pending"
+        )
+
+    def require_client_id(self) -> str:
+        """Return a registered client_id or raise a structured error if pending/missing."""
+        if not self.has_valid_client_id:
+            if self.application_slug or (
+                self.client_id and self.client_id.strip().lower() == "pending"
+            ):
+                raise RegistrationPendingError(
+                    "Application OAuth client_id is pending registration approval",
+                    code="registration_pending",
+                    status_code=503,
+                )
+            raise ClientConfigurationError(
+                "OAuth client_id is required before starting authorization",
+                code="invalid_client",
+                status_code=503,
+            )
+        assert self.client_id is not None
+        return self.client_id.strip()
 
     @property
     def effective_client_id(self) -> str:

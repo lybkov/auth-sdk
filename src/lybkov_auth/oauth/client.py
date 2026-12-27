@@ -84,7 +84,7 @@ def validate_id_token_claims(
     if not isinstance(subject, str) or not subject:
         raise TokenValidationError("ID token subject is missing")
     audiences = _audiences(claims.get("aud"))
-    client_id = config.effective_client_id
+    client_id = config.require_client_id()
     if client_id not in audiences:
         raise TokenValidationError("ID token audience mismatch")
     azp = claims.get("azp")
@@ -144,15 +144,16 @@ def _append_query(endpoint: str, params: Mapping[str, str]) -> str:
 def _client_auth_args(
     config: AuthConfig, form: dict[str, str]
 ) -> tuple[dict[str, str], httpx.BasicAuth | None]:
+    client_id = config.require_client_id()
     if config.token_endpoint_auth_method == "none":
-        form["client_id"] = config.effective_client_id
+        form["client_id"] = client_id
         return form, None
     if config.client_secret is None:
         raise ConfigurationError("client_secret is required for confidential OAuth client")
     secret = config.client_secret.get_secret_value()
     if config.token_endpoint_auth_method == "client_secret_basic":
-        return form, httpx.BasicAuth(config.effective_client_id, secret)
-    form["client_id"] = config.effective_client_id
+        return form, httpx.BasicAuth(client_id, secret)
+    form["client_id"] = client_id
     form["client_secret"] = secret
     return form, None
 
@@ -228,6 +229,13 @@ def _begin_authorization(
     return_to: str | None = None,
 ) -> tuple[str, AuthorizationRequest]:
     moment = utcnow()
+    client_id = config.require_client_id()
+    if config.token_endpoint_auth_method != "none" and config.client_secret is None:
+        raise ClientConfigurationError(
+            "client_secret is required for confidential OAuth authorization",
+            code="invalid_client",
+            status_code=503,
+        )
     target_redirect = redirect_uri or config.redirect_uri
     if target_redirect is None:
         raise StateError("redirect_uri is required")
@@ -252,7 +260,7 @@ def _begin_authorization(
         return_to=return_to,
     )
     params: dict[str, str] = {
-        "client_id": config.effective_client_id,
+        "client_id": client_id,
         "redirect_uri": target_redirect,
         "response_type": "code",
         "scope": " ".join(selected_scopes),
@@ -275,7 +283,7 @@ def _user_from_id_claims(claims: IdTokenClaims, config: AuthConfig) -> UserConte
     return UserContext(
         subject=claims.subject,
         issuer=claims.issuer,
-        client_id=config.effective_client_id,
+        client_id=config.require_client_id(),
         session_id=claims.session_id,
         auth_time=claims.auth_time,
         amr=claims.amr,
@@ -507,7 +515,7 @@ class OAuthClient:
         endpoint = discovery.get("end_session_endpoint")
         if not isinstance(endpoint, str):
             raise ConfigurationError("Issuer does not advertise end_session_endpoint")
-        params: dict[str, str] = {"client_id": self.config.effective_client_id}
+        params: dict[str, str] = {"client_id": self.config.require_client_id()}
         if id_token_hint is not None:
             params["id_token_hint"] = id_token_hint
         redirect = post_logout_redirect_uri or self.config.post_logout_redirect_uri
@@ -735,7 +743,7 @@ class AsyncOAuthClient:
         endpoint = discovery.get("end_session_endpoint")
         if not isinstance(endpoint, str):
             raise ConfigurationError("Issuer does not advertise end_session_endpoint")
-        params: dict[str, str] = {"client_id": self.config.effective_client_id}
+        params: dict[str, str] = {"client_id": self.config.require_client_id()}
         if id_token_hint is not None:
             params["id_token_hint"] = id_token_hint
         redirect = post_logout_redirect_uri or self.config.post_logout_redirect_uri
