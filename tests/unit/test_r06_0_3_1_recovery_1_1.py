@@ -333,7 +333,7 @@ from lybkov_auth.storage.sqlite import SQLiteStorage
 
 db_path = Path(sys.argv[1])
 mode = sys.argv[2]
-storage = SQLiteStorage(db_path)
+storage = SQLiteStorage(db_path, encryption_key=b"m" * 32)
 cfg = AuthConfig(
     issuer=PRODUCTION_ISSUER,
     application_slug="mp-app",
@@ -388,7 +388,7 @@ finally:
         assert "registration_required" in codes or "concurrent" in str(codes).lower()
 
         # Verify single consistent RegistrationState with initialized key and released lock
-        st = SQLiteStorage(db_path)
+        st = SQLiteStorage(db_path, encryption_key=b"m" * 32)
         loaded = st.load()
         assert loaded is not None and loaded.app_id == "mp-app" and loaded.instance_private_jwk
         assert st.acquire("reg:mp-app", "verifier", 5.0)

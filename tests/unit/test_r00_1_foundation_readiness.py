@@ -199,7 +199,7 @@ async def test_r00_1_07_async_sqlalchemy_storage_full_coverage(tmp_path: Path) -
     engine = sa_ext.create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     factory = sa_ext.async_sessionmaker(engine, expire_on_commit=False)
 
-    storage = AsyncSQLAlchemyStorage(factory, namespace="foundation-test")
+    storage = AsyncSQLAlchemyStorage(factory, namespace="foundation-test", encryption_key=b"f" * 32)
     await storage.create_tables(engine)
 
     # 1. AsyncPendingAuthorizationStore

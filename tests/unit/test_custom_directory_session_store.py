@@ -81,7 +81,7 @@ def test_custom_store_encrypts_tokens_at_rest(tmp_path: Path) -> None:
     raw_text = files[0].read_text(encoding="utf-8")
     assert "rt-plaintext-secret" not in raw_text
     assert "at-secret-value" not in raw_text
-    assert "enc:v1:" in raw_text
+    assert "enc:v2:" in raw_text
 
     wrong_store = CustomDirectorySessionStore(tmp_path, encryption_key=b"w" * 32)
     with pytest.raises(StorageError):

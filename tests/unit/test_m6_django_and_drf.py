@@ -16,7 +16,7 @@ from django.http import JsonResponse
 from django.test import AsyncClient, Client
 from django.urls import include, path
 
-from lybkov_auth import OAuthTokens, RegistrationState, SecretValue, UserContext
+from lybkov_auth import OAuthTokens, RegistrationState, UserContext
 from lybkov_auth.models.common import utcnow
 from tests.unit.conftest import (
     TEST_ISSUER,
@@ -216,7 +216,7 @@ def test_django_and_drf_adapters_and_orm_storage(keyring: KeyRing) -> None:
         return json_response(404, {})
 
     reset_django_auth()
-    orm_store = DjangoORMStorage(using="default", encryption_key=SecretValue("dj-enc-key"))
+    orm_store = DjangoORMStorage(using="default", encryption_key=b"d" * 32)
     auth = get_django_auth(transport=RouterTransport(handler), session_store=orm_store)
     get_django_async_auth(transport=RouterTransport(handler))
 

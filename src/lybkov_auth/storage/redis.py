@@ -8,6 +8,7 @@ import json
 import math
 import os
 import ssl
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -18,7 +19,7 @@ from ..exceptions import ConfigurationError, StateError
 from ..models.common import utcnow
 from ..models.session import AuthorizationRequest, LocalSession
 from ._redis_client import AsyncRedisClient, SyncRedisClient
-from .crypto import StorageCipher, require_storage_key
+from .crypto import StorageCipher, StorageKeyRing, require_storage_key
 from .interfaces import RotationClaim, RotationRecord, refresh_token_digest
 
 _LUA_CREATE = """
@@ -939,8 +940,12 @@ class RedisPendingAuthorizationStore:
         key_prefix: str = "lybkov_auth:v1",
         socket_timeout: float = 2.0,
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
     ) -> None:
-        self._cipher = StorageCipher(require_storage_key(encryption_key))
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         self._client = SyncRedisClient(redis_url, socket_timeout=socket_timeout)
         self._keys = _RedisKeyspace(key_prefix, derive_namespace(config, namespace))
 
@@ -976,8 +981,12 @@ class AsyncRedisPendingAuthorizationStore:
         key_prefix: str = "lybkov_auth:v1",
         socket_timeout: float = 2.0,
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
     ) -> None:
-        self._cipher = StorageCipher(require_storage_key(encryption_key))
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         self._client = AsyncRedisClient(redis_url, socket_timeout=socket_timeout)
         self._keys = _RedisKeyspace(key_prefix, derive_namespace(config, namespace))
 

@@ -24,6 +24,7 @@ from ..exceptions import (
 from ..models.registration import normalize_origin
 from ..models.session import CookieSpec
 from ..models.user import UserContext
+from ..storage.crypto import redact_secrets
 
 _ALLOWED_PROMPTS = frozenset({"none", "login", "consent", "select_account"})
 
@@ -121,7 +122,7 @@ def error_payload(exc: AuthError) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "error": {
             "code": exc.code,
-            "message": str(exc),
+            "message": redact_secrets(str(exc)),
         }
     }
     if exc.correlation_id:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -14,7 +14,7 @@ from ..exceptions import ConfigurationError, StateConflictError, StateError
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
-from .crypto import StorageCipher
+from .crypto import StorageCipher, StorageKeyRing
 from .interfaces import (
     RotationClaim,
     RotationRecord,
@@ -140,6 +140,8 @@ class SQLAlchemyStorage:
         external_session: Any = None,
         namespace: str = "default",
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
     ) -> None:
         self._sa = require_optional("sqlalchemy", "sqlalchemy")
         if session_factory is None and external_session is None:
@@ -149,7 +151,9 @@ class SQLAlchemyStorage:
         self._factory = session_factory
         self._external_session = external_session
         self.namespace = namespace
-        self._cipher = StorageCipher(encryption_key)
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         self.metadata, self._tables = build_sqlalchemy_metadata()
 
     @contextmanager
@@ -592,6 +596,8 @@ class AsyncSQLAlchemyStorage:
         external_session: Any = None,
         namespace: str = "default",
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
     ) -> None:
         self._sa = require_optional("sqlalchemy", "sqlalchemy")
         require_optional("sqlalchemy.ext.asyncio", "sqlalchemy")
@@ -602,7 +608,9 @@ class AsyncSQLAlchemyStorage:
         self._factory = session_factory
         self._external_session = external_session
         self.namespace = namespace
-        self._cipher = StorageCipher(encryption_key)
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         self.metadata, self._tables = build_sqlalchemy_metadata()
 
     @asynccontextmanager

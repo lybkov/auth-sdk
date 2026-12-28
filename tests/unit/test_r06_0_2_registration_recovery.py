@@ -423,7 +423,7 @@ def test_t15_t16_t17_migration_and_storage_adapters() -> None:
     assert roundtrip.client_id == "client-040"
 
     with TemporaryDirectory() as directory:
-        sqlite_store = SQLiteStorage(Path(directory) / "state.db")
+        sqlite_store = SQLiteStorage(Path(directory) / "state.db", encryption_key=b"r" * 32)
         sqlite_store.save(roundtrip)
         loaded_sqlite = sqlite_store.load()
         assert loaded_sqlite is not None
@@ -434,7 +434,7 @@ def test_t15_t16_t17_migration_and_storage_adapters() -> None:
         from sqlalchemy.orm import sessionmaker
 
         sa_engine = create_engine(f"sqlite:///{Path(directory) / 'sa.db'}")
-        sa_storage = SQLAlchemyStorage(sessionmaker(bind=sa_engine))
+        sa_storage = SQLAlchemyStorage(sessionmaker(bind=sa_engine), encryption_key=b"r" * 32)
         sa_storage.create_tables(sa_engine)
         try:
             sa_storage.save(roundtrip)
@@ -447,7 +447,8 @@ def test_t15_t16_t17_migration_and_storage_adapters() -> None:
         async def check_async_sa() -> None:
             asa_engine = create_async_engine(f"sqlite+aiosqlite:///{Path(directory) / 'asa.db'}")
             asa = AsyncSQLAlchemyStorage(
-                async_sessionmaker(bind=asa_engine, expire_on_commit=False)
+                async_sessionmaker(bind=asa_engine, expire_on_commit=False),
+                encryption_key=b"r" * 32,
             )
             await asa.create_tables(asa_engine)
             try:

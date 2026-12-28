@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ from ..exceptions import ConfigurationError, StateConflictError, StateError, Sto
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import LocalSession
-from .crypto import StorageCipher, require_storage_key
+from .crypto import StorageCipher, StorageKeyRing
 from .interfaces import (
     RotationClaim,
     RotationRecord,
@@ -64,10 +64,14 @@ class FileCredentialsStore:
         path: str | Path,
         *,
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
         namespace: str = "default",
     ) -> None:
         self.path = Path(path)
-        self._cipher = StorageCipher(require_storage_key(encryption_key))
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         self._aad = json.dumps(["file-credentials", namespace, str(self.path.absolute())])
         self._lock_path = Path(f"{self.path}.lock")
         self._thread_lock = _process_lock_for(self.path)
@@ -192,12 +196,16 @@ class FileSessionStore:
         path: str | Path,
         *,
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
         namespace: str = "default",
     ) -> None:
         self.path = Path(path)
         if not self.path.name:
             raise ConfigurationError("session store path must point to a file")
-        self._cipher = StorageCipher(require_storage_key(encryption_key))
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         self._aad = json.dumps(["file-sessions", namespace, str(self.path.absolute())])
         self._lock_path = self.path.with_name(f"{self.path.name}.lock")
 
@@ -256,7 +264,11 @@ class FileSessionStore:
                 self._cipher.decrypt_text(text, aad=self._aad)
                 return False
             sessions, rotations = self._parse_db(text)
-            legacy_cipher = StorageCipher(legacy_encryption_key)
+            legacy_cipher = (
+                StorageCipher(legacy_encryption_key, require_key=False)
+                if legacy_encryption_key is not None
+                else StorageCipher(require_key=False)
+            )
             for session_id, payload in sessions.items():
                 if "enc" in payload:
                     decoded = legacy_cipher.decrypt_text(str(payload["enc"]), aad=session_id)

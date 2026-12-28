@@ -40,5 +40,5 @@ def test_public_bff_exports() -> None:
 
 
 def test_version_and_user_agent_consistency() -> None:
-    assert __version__ == "0.5.4"
-    assert AuthConfig().user_agent == "lybkov-auth/0.5.4"
+    assert __version__
+    assert AuthConfig().user_agent == f"lybkov-auth/{__version__}"

@@ -7,7 +7,7 @@ import hashlib
 import json
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +16,8 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..config import AuthConfig, SecretValue
-from ..exceptions import StorageError
+from ..exceptions import ConfigurationError, StorageError
+from ..models.common import utcnow
 from ..models.session import LocalSession
 from ._redis_client import SyncRedisClient
 from .file import FileCredentialsStore
@@ -591,4 +592,667 @@ def migrate_redis_sessions(
         failed_sessions=failed,
         lock_lost=lock_lost,
         undecryptable_sessions=undecryptable,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptionMigrationResult:
+    credentials_migrated: int = 0
+    sessions_migrated: int = 0
+    pending_migrated: int = 0
+    already_encrypted: int = 0
+    skipped_expired: int = 0
+    errors: int = 0
+    verified: bool = False
+
+
+def _reencrypt_value(
+    cipher: Any,
+    raw_value: str,
+    *,
+    aad: str,
+    allow_plaintext: bool,
+    legacy_keys: Sequence[SecretValue | bytes],
+) -> tuple[str | None, bool]:
+    """Return (new_ciphertext_or_None_if_already_current, migrated_flag)."""
+    if not cipher.needs_reencryption(raw_value):
+        return None, False
+    plaintext, _fmt = cipher.decrypt_for_migration(
+        raw_value,
+        aad=aad,
+        allow_plaintext=allow_plaintext,
+        legacy_keys=legacy_keys,
+    )
+    return cipher.encrypt_text(plaintext, aad=aad), True
+
+
+def migrate_storage_encryption(
+    storage: Any,
+    *,
+    legacy_keys: Sequence[SecretValue | bytes] = (),
+    allow_plaintext: bool = True,
+) -> EncryptionMigrationResult:
+    """Idempotently migrate plaintext, v1, or rotated-key records to the primary v2 key."""
+    cipher = getattr(storage, "_cipher", None)
+    if cipher is None or not cipher.enabled:
+        raise ConfigurationError("Target storage must have an active encryption key")
+
+    cred_mig = sess_mig = pend_mig = already = expired = errors = 0
+    now = utcnow()
+    ns = getattr(storage, "namespace", "default")
+
+    # 1. FileCredentialsStore / FileSessionStore
+    if hasattr(storage, "path") and hasattr(storage, "_aad") and not hasattr(storage, "_tx"):
+        with storage._locked():
+            if not storage.path.exists():
+                return EncryptionMigrationResult(verified=True)
+            text = storage.path.read_text(encoding="utf-8")
+            new_text, changed = _reencrypt_value(
+                cipher,
+                text,
+                aad=storage._aad,
+                allow_plaintext=allow_plaintext,
+                legacy_keys=legacy_keys,
+            )
+            if changed and new_text is not None:
+                storage._write_raw_unlocked(new_text) if hasattr(
+                    storage, "_write_raw_unlocked"
+                ) else storage.path.write_text(new_text, encoding="utf-8")
+                return EncryptionMigrationResult(
+                    credentials_migrated=1 if "file-credentials" in storage._aad else 0,
+                    sessions_migrated=1 if "file-sessions" in storage._aad else 0,
+                    verified=True,
+                )
+            return EncryptionMigrationResult(already_encrypted=1, verified=True)
+
+    # 2. SQLiteStorage
+    if hasattr(storage, "_tx") and hasattr(storage, "path"):
+        now_ts = now.timestamp()
+        with storage._tx(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT payload FROM lybkov_auth_credentials WHERE namespace = ?", (ns,)
+            ).fetchone()
+            if row is not None:
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(row["payload"]),
+                    aad=f"cred:{ns}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    conn.execute(
+                        "UPDATE lybkov_auth_credentials SET payload = ? WHERE namespace = ?",
+                        (new_val, ns),
+                    )
+                    cred_mig += 1
+                else:
+                    already += 1
+
+            for row in conn.execute(
+                "SELECT session_id, payload, expires_at FROM lybkov_auth_sessions "
+                "WHERE namespace = ?",
+                (ns,),
+            ).fetchall():
+                sid = str(row["session_id"])
+                if float(row["expires_at"]) <= now_ts:
+                    conn.execute(
+                        "DELETE FROM lybkov_auth_sessions WHERE namespace = ? AND session_id = ?",
+                        (ns, sid),
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(row["payload"]),
+                    aad=f"sess:{ns}:{sid}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    conn.execute(
+                        "UPDATE lybkov_auth_sessions SET payload = ? "
+                        "WHERE namespace = ? AND session_id = ?",
+                        (new_val, ns, sid),
+                    )
+                    sess_mig += 1
+                else:
+                    already += 1
+
+            for row in conn.execute(
+                "SELECT state, payload, expires_at FROM lybkov_auth_pending WHERE namespace = ?",
+                (ns,),
+            ).fetchall():
+                st = str(row["state"])
+                if float(row["expires_at"]) <= now_ts:
+                    conn.execute(
+                        "DELETE FROM lybkov_auth_pending WHERE namespace = ? AND state = ?",
+                        (ns, st),
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(row["payload"]),
+                    aad=f"pending:{ns}:{st}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    conn.execute(
+                        "UPDATE lybkov_auth_pending SET payload = ? "
+                        "WHERE namespace = ? AND state = ?",
+                        (new_val, ns, st),
+                    )
+                    pend_mig += 1
+                else:
+                    already += 1
+
+        verified = True
+        with storage._tx(immediate=False) as conn:
+            for tbl, col in (
+                ("lybkov_auth_credentials", "payload"),
+                ("lybkov_auth_sessions", "payload"),
+                ("lybkov_auth_pending", "payload"),
+            ):
+                for r in conn.execute(
+                    f"SELECT {col} FROM {tbl} WHERE namespace = ?", (ns,)  # noqa: S608
+                ).fetchall():
+                    if cipher.needs_reencryption(str(r[0])):
+                        verified = False
+                        break
+        return EncryptionMigrationResult(
+            cred_mig, sess_mig, pend_mig, already, expired, errors, verified
+        )
+
+    # 3. PostgreSQLStorage
+    if hasattr(storage, "_tx") and hasattr(storage, "_pool"):
+        with storage._tx() as conn:
+            row = conn.execute(
+                "SELECT payload FROM lybkov_auth_credentials WHERE namespace = %s FOR UPDATE",
+                (ns,),
+            ).fetchone()
+            if row is not None:
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(row[0]),
+                    aad=f"cred:{ns}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    conn.execute(
+                        "UPDATE lybkov_auth_credentials SET payload = %s WHERE namespace = %s",
+                        (new_val, ns),
+                    )
+                    cred_mig += 1
+                else:
+                    already += 1
+
+            for sid, payload, exp in conn.execute(
+                "SELECT session_id, payload, expires_at FROM lybkov_auth_sessions "
+                "WHERE namespace = %s FOR UPDATE",
+                (ns,),
+            ).fetchall():
+                if exp <= now:
+                    conn.execute(
+                        "DELETE FROM lybkov_auth_sessions WHERE namespace = %s AND session_id = %s",
+                        (ns, sid),
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"sess:{ns}:{sid}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    conn.execute(
+                        "UPDATE lybkov_auth_sessions SET payload = %s "
+                        "WHERE namespace = %s AND session_id = %s",
+                        (new_val, ns, sid),
+                    )
+                    sess_mig += 1
+                else:
+                    already += 1
+
+            for st, payload, exp in conn.execute(
+                "SELECT state, payload, expires_at FROM lybkov_auth_pending "
+                "WHERE namespace = %s FOR UPDATE",
+                (ns,),
+            ).fetchall():
+                if exp <= now:
+                    conn.execute(
+                        "DELETE FROM lybkov_auth_pending WHERE namespace = %s AND state = %s",
+                        (ns, st),
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"pending:{ns}:{st}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    conn.execute(
+                        "UPDATE lybkov_auth_pending SET payload = %s "
+                        "WHERE namespace = %s AND state = %s",
+                        (new_val, ns, st),
+                    )
+                    pend_mig += 1
+                else:
+                    already += 1
+
+        verified = True
+        with storage._tx() as conn:
+            for tbl in ("lybkov_auth_credentials", "lybkov_auth_sessions", "lybkov_auth_pending"):
+                for (val,) in conn.execute(
+                    f"SELECT payload FROM {tbl} WHERE namespace = %s", (ns,)  # noqa: S608
+                ).fetchall():
+                    if cipher.needs_reencryption(str(val)):
+                        verified = False
+                        break
+        return EncryptionMigrationResult(
+            cred_mig, sess_mig, pend_mig, already, expired, errors, verified
+        )
+
+    # 4. SQLAlchemyStorage
+    if hasattr(storage, "_session") and hasattr(storage, "_tables"):
+        sa = storage._sa
+        t_cred = storage._tables["credentials"]
+        t_sess = storage._tables["sessions"]
+        t_pend = storage._tables["pending_auth"]
+        with storage._session() as db:
+            row = db.execute(sa.select(t_cred.c.payload).where(t_cred.c.namespace == ns)).first()
+            if row is not None:
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(row[0]),
+                    aad=f"cred:{ns}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    db.execute(
+                        t_cred.update().where(t_cred.c.namespace == ns).values(payload=new_val)
+                    )
+                    cred_mig += 1
+                else:
+                    already += 1
+
+            for sid, payload, exp in db.execute(
+                sa.select(t_sess.c.session_id, t_sess.c.payload, t_sess.c.expires_at).where(
+                    t_sess.c.namespace == ns
+                )
+            ).all():
+                exp_dt = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp
+                if exp_dt <= now:
+                    db.execute(
+                        t_sess.delete().where(
+                            t_sess.c.namespace == ns, t_sess.c.session_id == sid
+                        )
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"sess:{ns}:{sid}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    db.execute(
+                        t_sess.update()
+                        .where(t_sess.c.namespace == ns, t_sess.c.session_id == sid)
+                        .values(payload=new_val)
+                    )
+                    sess_mig += 1
+                else:
+                    already += 1
+
+            for st, payload, exp in db.execute(
+                sa.select(t_pend.c.state, t_pend.c.payload, t_pend.c.expires_at).where(
+                    t_pend.c.namespace == ns
+                )
+            ).all():
+                exp_dt = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp
+                if exp_dt <= now:
+                    db.execute(
+                        t_pend.delete().where(t_pend.c.namespace == ns, t_pend.c.state == st)
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"pending:{ns}:{st}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    db.execute(
+                        t_pend.update()
+                        .where(t_pend.c.namespace == ns, t_pend.c.state == st)
+                        .values(payload=new_val)
+                    )
+                    pend_mig += 1
+                else:
+                    already += 1
+
+        verified = True
+        with storage._session() as db:
+            for tbl in (t_cred, t_sess, t_pend):
+                for (val,) in db.execute(
+                    sa.select(tbl.c.payload).where(tbl.c.namespace == ns)
+                ).all():
+                    if cipher.needs_reencryption(str(val)):
+                        verified = False
+                        break
+        return EncryptionMigrationResult(
+            cred_mig, sess_mig, pend_mig, already, expired, errors, verified
+        )
+
+    # 5. DjangoORMStorage
+    if hasattr(storage, "_models") and hasattr(storage, "_atomic"):
+        m = storage._models()
+        with storage._atomic():
+            cred = (
+                m.AuthCredentialRecord.objects.using(storage.using)
+                .filter(namespace=ns)
+                .first()
+            )
+            if cred is not None:
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(cred.payload),
+                    aad=f"cred:{ns}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    cred.payload = new_val
+                    cred.save(using=storage.using, update_fields=["payload"])
+                    cred_mig += 1
+                else:
+                    already += 1
+
+            for rec in list(
+                m.AuthSessionRecord.objects.using(storage.using).filter(namespace=ns)
+            ):
+                if rec.expires_at <= now:
+                    rec.delete(using=storage.using)
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(rec.payload),
+                    aad=f"sess:{ns}:{rec.session_id}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    rec.payload = new_val
+                    rec.save(using=storage.using, update_fields=["payload"])
+                    sess_mig += 1
+                else:
+                    already += 1
+
+            for rec in list(
+                m.AuthPendingAuthRecord.objects.using(storage.using).filter(namespace=ns)
+            ):
+                if rec.expires_at <= now:
+                    rec.delete(using=storage.using)
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(rec.payload),
+                    aad=f"pending:{ns}:{rec.state}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    rec.payload = new_val
+                    rec.save(using=storage.using, update_fields=["payload"])
+                    pend_mig += 1
+                else:
+                    already += 1
+
+        verified = True
+        for model in (m.AuthCredentialRecord, m.AuthSessionRecord, m.AuthPendingAuthRecord):
+            for rec in model.objects.using(storage.using).filter(namespace=ns):
+                if cipher.needs_reencryption(str(rec.payload)):
+                    verified = False
+                    break
+        return EncryptionMigrationResult(
+            cred_mig, sess_mig, pend_mig, already, expired, errors, verified
+        )
+
+    raise StorageError(
+        f"Unsupported storage type for encryption migration: {type(storage).__name__}"
+    )
+
+
+async def async_migrate_storage_encryption(
+    storage: Any,
+    *,
+    legacy_keys: Sequence[SecretValue | bytes] = (),
+    allow_plaintext: bool = True,
+) -> EncryptionMigrationResult:
+    """Async equivalent of migrate_storage_encryption for AsyncPostgreSQL/AsyncSQLAlchemy."""
+    cipher = getattr(storage, "_cipher", None)
+    if cipher is None or not cipher.enabled:
+        raise ConfigurationError("Target storage must have an active encryption key")
+
+    cred_mig = sess_mig = pend_mig = already = expired = errors = 0
+    now = utcnow()
+    ns = getattr(storage, "namespace", "default")
+
+    if hasattr(storage, "_tx") and hasattr(storage, "_pool"):
+        async with storage._tx() as conn:
+            cur = await conn.execute(
+                "SELECT payload FROM lybkov_auth_credentials WHERE namespace = %s FOR UPDATE",
+                (ns,),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(row[0]),
+                    aad=f"cred:{ns}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    await conn.execute(
+                        "UPDATE lybkov_auth_credentials SET payload = %s WHERE namespace = %s",
+                        (new_val, ns),
+                    )
+                    cred_mig += 1
+                else:
+                    already += 1
+
+            cur = await conn.execute(
+                "SELECT session_id, payload, expires_at FROM lybkov_auth_sessions "
+                "WHERE namespace = %s FOR UPDATE",
+                (ns,),
+            )
+            for sid, payload, exp in await cur.fetchall():
+                if exp <= now:
+                    await conn.execute(
+                        "DELETE FROM lybkov_auth_sessions WHERE namespace = %s AND session_id = %s",
+                        (ns, sid),
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"sess:{ns}:{sid}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    await conn.execute(
+                        "UPDATE lybkov_auth_sessions SET payload = %s "
+                        "WHERE namespace = %s AND session_id = %s",
+                        (new_val, ns, sid),
+                    )
+                    sess_mig += 1
+                else:
+                    already += 1
+
+            cur = await conn.execute(
+                "SELECT state, payload, expires_at FROM lybkov_auth_pending "
+                "WHERE namespace = %s FOR UPDATE",
+                (ns,),
+            )
+            for st, payload, exp in await cur.fetchall():
+                if exp <= now:
+                    await conn.execute(
+                        "DELETE FROM lybkov_auth_pending WHERE namespace = %s AND state = %s",
+                        (ns, st),
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"pending:{ns}:{st}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    await conn.execute(
+                        "UPDATE lybkov_auth_pending SET payload = %s "
+                        "WHERE namespace = %s AND state = %s",
+                        (new_val, ns, st),
+                    )
+                    pend_mig += 1
+                else:
+                    already += 1
+
+        verified = True
+        async with storage._tx() as conn:
+            for tbl in ("lybkov_auth_credentials", "lybkov_auth_sessions", "lybkov_auth_pending"):
+                cur = await conn.execute(
+                    f"SELECT payload FROM {tbl} WHERE namespace = %s", (ns,)  # noqa: S608
+                )
+                for (val,) in await cur.fetchall():
+                    if cipher.needs_reencryption(str(val)):
+                        verified = False
+                        break
+        return EncryptionMigrationResult(
+            cred_mig, sess_mig, pend_mig, already, expired, errors, verified
+        )
+
+    if hasattr(storage, "_session") and hasattr(storage, "_tables"):
+        sa = storage._sa
+        t_cred = storage._tables["credentials"]
+        t_sess = storage._tables["sessions"]
+        t_pend = storage._tables["pending_auth"]
+        async with storage._session() as db:
+            row = (
+                await db.execute(sa.select(t_cred.c.payload).where(t_cred.c.namespace == ns))
+            ).first()
+            if row is not None:
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(row[0]),
+                    aad=f"cred:{ns}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    await db.execute(
+                        t_cred.update().where(t_cred.c.namespace == ns).values(payload=new_val)
+                    )
+                    cred_mig += 1
+                else:
+                    already += 1
+
+            for sid, payload, exp in (
+                await db.execute(
+                    sa.select(t_sess.c.session_id, t_sess.c.payload, t_sess.c.expires_at).where(
+                        t_sess.c.namespace == ns
+                    )
+                )
+            ).all():
+                exp_dt = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp
+                if exp_dt <= now:
+                    await db.execute(
+                        t_sess.delete().where(
+                            t_sess.c.namespace == ns, t_sess.c.session_id == sid
+                        )
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"sess:{ns}:{sid}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    await db.execute(
+                        t_sess.update()
+                        .where(t_sess.c.namespace == ns, t_sess.c.session_id == sid)
+                        .values(payload=new_val)
+                    )
+                    sess_mig += 1
+                else:
+                    already += 1
+
+            for st, payload, exp in (
+                await db.execute(
+                    sa.select(t_pend.c.state, t_pend.c.payload, t_pend.c.expires_at).where(
+                        t_pend.c.namespace == ns
+                    )
+                )
+            ).all():
+                exp_dt = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp
+                if exp_dt <= now:
+                    await db.execute(
+                        t_pend.delete().where(t_pend.c.namespace == ns, t_pend.c.state == st)
+                    )
+                    expired += 1
+                    continue
+                new_val, changed = _reencrypt_value(
+                    cipher,
+                    str(payload),
+                    aad=f"pending:{ns}:{st}",
+                    allow_plaintext=allow_plaintext,
+                    legacy_keys=legacy_keys,
+                )
+                if changed and new_val is not None:
+                    await db.execute(
+                        t_pend.update()
+                        .where(t_pend.c.namespace == ns, t_pend.c.state == st)
+                        .values(payload=new_val)
+                    )
+                    pend_mig += 1
+                else:
+                    already += 1
+
+        verified = True
+        async with storage._session() as db:
+            for tbl in (t_cred, t_sess, t_pend):
+                for (val,) in (
+                    await db.execute(sa.select(tbl.c.payload).where(tbl.c.namespace == ns))
+                ).all():
+                    if cipher.needs_reencryption(str(val)):
+                        verified = False
+                        break
+        return EncryptionMigrationResult(
+            cred_mig, sess_mig, pend_mig, already, expired, errors, verified
+        )
+
+    raise StorageError(
+        f"Unsupported async storage type for encryption migration: {type(storage).__name__}"
     )

@@ -10,7 +10,7 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +20,7 @@ from ..exceptions import StateConflictError, StateError, StorageError
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
-from .crypto import StorageCipher
+from .crypto import StorageCipher, StorageKeyRing
 from .interfaces import (
     RotationClaim,
     RotationRecord,
@@ -118,12 +118,16 @@ class SQLiteStorage:
         *,
         namespace: str = "default",
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
         wal: bool = True,
         timeout: float = 5.0,
     ) -> None:
         self.path = Path(path)
         self.namespace = namespace
-        self._cipher = StorageCipher(encryption_key)
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         self._wal = wal
         self._timeout = timeout
         self._lock = threading.RLock()

@@ -14,7 +14,6 @@ from lybkov_auth import (
     LocalSession,
     OAuthTokens,
     RegistrationState,
-    SecretValue,
     StateConflictError,
     UserContext,
 )
@@ -32,7 +31,7 @@ def test_sqlite_storage_and_universal_migration_s05_to_s07_s15_to_s20(tmp_path: 
     sqlite_store = SQLiteStorage(
         db_path,
         namespace="app-a",
-        encryption_key=SecretValue("sqlite-enc-key-123"),
+        encryption_key=b"q" * 32,
     )
     assert (db_path.stat().st_mode & 0o777) == 0o600
     assert sqlite_store.schema_version() == 1
@@ -66,7 +65,7 @@ def test_sqlite_storage_and_universal_migration_s05_to_s07_s15_to_s20(tmp_path: 
     engine = create_engine(f"sqlite:///{tmp_path / 'sa.sqlite3'}")
     SessionLocal = sessionmaker(bind=engine)
     sa_store = SQLAlchemyStorage(
-        SessionLocal, namespace="app-a", encryption_key=SecretValue("sa-key")
+        SessionLocal, namespace="app-a", encryption_key=b"s" * 32
     )
     sa_store.create_tables(engine)
 
@@ -94,11 +93,13 @@ def test_sqlite_storage_and_universal_migration_s05_to_s07_s15_to_s20(tmp_path: 
 def test_sqlalchemy_external_session_no_auto_commit_s11_s13_s14(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{tmp_path / 'sa_ext.sqlite3'}")
     SessionLocal = sessionmaker(bind=engine)
-    sa_init = SQLAlchemyStorage(SessionLocal)
+    sa_init = SQLAlchemyStorage(SessionLocal, encryption_key=b"e" * 32)
     sa_init.create_tables(engine)
 
     with SessionLocal() as ext_db:
-        ext_store = SQLAlchemyStorage(external_session=ext_db, namespace="ext")
+        ext_store = SQLAlchemyStorage(
+            external_session=ext_db, namespace="ext", encryption_key=b"e" * 32
+        )
         ext_store.save(RegistrationState(app_id="ext", client_id="cid-ext"))
         # Caller rolls back outer transaction -> SDK change is rolled back cleanly!
         ext_db.rollback()
@@ -111,7 +112,9 @@ def test_sqlalchemy_external_session_no_auto_commit_s11_s13_s14(tmp_path: Path) 
 async def test_async_sqlalchemy_storage_s12(tmp_path: Path) -> None:
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sa_async.sqlite3'}")
     async_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    store = AsyncSQLAlchemyStorage(async_factory, namespace="async-app")
+    store = AsyncSQLAlchemyStorage(
+        async_factory, namespace="async-app", encryption_key=b"a" * 32
+    )
     await store.create_tables(engine)
 
     now = utcnow()

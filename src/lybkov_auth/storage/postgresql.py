@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -14,7 +14,7 @@ from ..exceptions import ConfigurationError, StateConflictError, StateError
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
-from .crypto import StorageCipher
+from .crypto import StorageCipher, StorageKeyRing
 from .interfaces import (
     RotationClaim,
     RotationRecord,
@@ -121,9 +121,15 @@ class PostgreSQLStorage:
         pool: Any = None,
         namespace: str = "default",
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
     ) -> None:
         require_optional("psycopg", "postgresql")
         pool_mod = require_optional("psycopg_pool", "postgresql")
+        self.namespace = namespace
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         if pool is not None:
             self._pool = pool
             self._owns_pool = False
@@ -132,8 +138,6 @@ class PostgreSQLStorage:
             self._owns_pool = True
         else:
             raise ConfigurationError("PostgreSQLStorage requires dsn or external pool")
-        self.namespace = namespace
-        self._cipher = StorageCipher(encryption_key)
 
     def close(self) -> None:
         if self._owns_pool:
@@ -691,9 +695,15 @@ class AsyncPostgreSQLStorage:
         pool: Any = None,
         namespace: str = "default",
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
     ) -> None:
         require_optional("psycopg", "postgresql")
         pool_mod = require_optional("psycopg_pool", "postgresql")
+        self.namespace = namespace
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
         if pool is not None:
             self._pool = pool
             self._owns_pool = False
@@ -703,8 +713,6 @@ class AsyncPostgreSQLStorage:
         else:
             raise ConfigurationError("AsyncPostgreSQLStorage requires dsn or external pool")
         self._opened = pool is not None
-        self.namespace = namespace
-        self._cipher = StorageCipher(encryption_key)
 
     async def open(self) -> None:
         if self._owns_pool and not self._opened:

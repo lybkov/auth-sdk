@@ -197,8 +197,9 @@ def test_fastapi_bff_login_routes_rbac_fail_closed_and_ws_f01_to_f20_b01_to_b10(
         qs = parse_qs(urlsplit(login_resp.headers["location"]).query)
         oauth_state = qs["state"][0]
         # Peek nonce from pending store? Or use callback via saved nonce:
-        req_obj = auth.core._pending_store._items[oauth_state]  # type: ignore[attr-defined]
-        state["nonce"] = req_obj.nonce
+        req_obj = auth.core._pending_store._sync._items[oauth_state]  # type: ignore[attr-defined]
+        decoded_req = auth.core._pending_store._sync._decode(oauth_state, req_obj)  # type: ignore[attr-defined]
+        state["nonce"] = decoded_req.nonce
 
         callback_path = (
             f"/auth/callback?code=c1&state={oauth_state}&iss={TEST_ISSUER}&return_to=//evil.com"

@@ -351,7 +351,7 @@ async def test_rr_t64_t65_t72_sqlalchemy_sync_async_recovery() -> None:
     metadata, _tables = build_sqlalchemy_metadata()
     sync_engine = sa.create_engine("sqlite:///:memory:")
     metadata.create_all(sync_engine)
-    sa_sync = SQLAlchemyStorage(sessionmaker(bind=sync_engine))
+    sa_sync = SQLAlchemyStorage(sessionmaker(bind=sync_engine), encryption_key=b"s" * 32)
     assert sa_sync.supports_durable_refresh_recovery is True
     sess = _make_expired_access_session("sess-sa-sync", "rt-sa-1")
     sa_sync.create(sess)
@@ -365,7 +365,8 @@ async def test_rr_t64_t65_t72_sqlalchemy_sync_async_recovery() -> None:
     async with async_engine.begin() as conn:
         await conn.run_sync(metadata.create_all)
     sa_async = AsyncSQLAlchemyStorage(
-        async_sessionmaker(bind=async_engine, expire_on_commit=False)
+        async_sessionmaker(bind=async_engine, expire_on_commit=False),
+        encryption_key=b"s" * 32,
     )
     assert sa_async.supports_durable_refresh_recovery is True
     sess_a = _make_expired_access_session("sess-sa-async", "rt-sa-a1")

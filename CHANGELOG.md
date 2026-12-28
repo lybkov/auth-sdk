@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.8 (2026-12-28)
+
+- **Mandatory Storage Encryption (SDK-02 F01):** Enforced 32-byte AEAD encryption keys (`require_storage_key`) across `PostgreSQLStorage`, `AsyncPostgreSQLStorage`, `SQLiteStorage`, `SQLAlchemyStorage`, `AsyncSQLAlchemyStorage`, and `DjangoORMStorage`; encrypted `InMemory*` stores at rest in RAM with ephemeral keys.
+- **Centralized Key Management & Rotation (SDK-02 F02):** Added `StorageKeyRing`, `derive_storage_key`, `compute_key_id`, and `enc:v2:<kid>:<payload>` format with seamless decryption of `enc:v1` and rotated `previous_keys`.
+- **Idempotent Encryption Migration (SDK-02 F03):** Added `migrate_storage_encryption`, `async_migrate_storage_encryption`, and `EncryptionMigrationResult` with format auto-detection, crash recovery, and post-migration verification.
+- **Secret Redaction (SDK-02 F06):** Added `redact_secrets()` and applied it to `error_payload()`.
+
 ## 0.5.4 (2026-12-21)
 
 - Exported `error_payload`, `error_to_http_status`, `validate_prompt`, and `validate_return_url` from the top-level `lybkov_auth` public API.

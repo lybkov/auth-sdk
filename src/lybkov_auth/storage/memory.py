@@ -6,15 +6,19 @@ Warning: In-memory stores are NOT safe for multi-process production deployments.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 
+from ..config import SecretValue
 from ..exceptions import StateConflictError, StateError
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
+from .crypto import StorageCipher, StorageKeyRing
 from .interfaces import (
     RotationClaim,
     RotationRecord,
@@ -23,31 +27,67 @@ from .interfaces import (
 )
 
 
+def _memory_cipher(
+    encryption_key: SecretValue | bytes | None,
+    *,
+    previous_keys: Sequence[SecretValue | bytes] = (),
+    keyring: StorageKeyRing | None = None,
+) -> StorageCipher:
+    if keyring is not None:
+        return StorageCipher(keyring=keyring, require_key=True)
+    if encryption_key is not None:
+        return StorageCipher(encryption_key, previous_keys=previous_keys, require_key=True)
+    return StorageCipher(os.urandom(32), previous_keys=previous_keys, require_key=True)
+
+
 class InMemoryCredentialsStore:
-    def __init__(self, initial: RegistrationState | None = None) -> None:
-        self._state = initial
+    def __init__(
+        self,
+        initial: RegistrationState | None = None,
+        *,
+        encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
+    ) -> None:
+        self._cipher = _memory_cipher(encryption_key, previous_keys=previous_keys, keyring=keyring)
+        self._state_enc: str | None = None
         self._lock = threading.RLock()
+        if initial is not None:
+            self._state_enc = self._encrypt(initial)
+
+    def _encrypt(self, state: RegistrationState) -> str:
+        return self._cipher.encrypt_text(
+            json.dumps(state.to_storage_dict(), separators=(",", ":")), aad="mem:cred"
+        )
+
+    def _decrypt(self) -> RegistrationState | None:
+        if self._state_enc is None:
+            return None
+        raw = self._cipher.decrypt_text(self._state_enc, aad="mem:cred")
+        return RegistrationState.from_storage_dict(json.loads(raw))
 
     def load(self) -> RegistrationState | None:
         with self._lock:
-            return self._state
+            return self._decrypt()
 
     def save(self, state: RegistrationState, *, expected_version: int | None = None) -> None:
         with self._lock:
-            prev_ver = self._state.version if self._state is not None else 0
+            current = self._decrypt()
+            prev_ver = current.version if current is not None else 0
             if expected_version is not None and prev_ver != expected_version:
                 raise StateConflictError("credentials state version conflict")
             state.version = prev_ver + 1
-            self._state = state
+            self._state_enc = self._encrypt(state)
 
     def update(
         self, updater: Callable[[RegistrationState | None], RegistrationState]
     ) -> RegistrationState:
         with self._lock:
-            prev_ver = self._state.version if self._state is not None else 0
-            updated = updater(self._state)
+            current = self._decrypt()
+            prev_ver = current.version if current is not None else 0
+            updated = updater(current)
             updated.version = prev_ver + 1
-            self._state = updated
+            self._state_enc = self._encrypt(updated)
             return updated
 
 
@@ -55,25 +95,44 @@ InMemoryRegistrationStore = InMemoryCredentialsStore
 
 
 class InMemoryPendingAuthorizationStore:
-    def __init__(self) -> None:
-        self._items: dict[str, AuthorizationRequest] = {}
+    def __init__(
+        self,
+        *,
+        encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
+    ) -> None:
+        self._cipher = _memory_cipher(encryption_key, previous_keys=previous_keys, keyring=keyring)
+        self._items: dict[str, str] = {}
         self._lock = threading.Lock()
+
+    def _encode(self, request: AuthorizationRequest) -> str:
+        return self._cipher.encrypt_text(
+            json.dumps(request.to_dict(), separators=(",", ":")),
+            aad=f"mem:pending:{request.state}",
+        )
+
+    def _decode(self, state: str, raw: str) -> AuthorizationRequest:
+        return AuthorizationRequest.from_dict(
+            json.loads(self._cipher.decrypt_text(raw, aad=f"mem:pending:{state}"))
+        )
 
     def put(self, request: AuthorizationRequest) -> None:
         with self._lock:
             self._purge()
             if request.state in self._items:
                 raise StateError("authorization state collision")
-            self._items[request.state] = request
+            self._items[request.state] = self._encode(request)
 
     def consume(self, state: str) -> AuthorizationRequest | None:
         with self._lock:
             self._purge()
-            return self._items.pop(state, None)
+            raw = self._items.pop(state, None)
+            return self._decode(state, raw) if raw is not None else None
 
     def _purge(self) -> None:
         now = utcnow()
-        for key in [k for k, v in self._items.items() if v.is_expired(now)]:
+        for key in [k for k, v in list(self._items.items()) if self._decode(k, v).is_expired(now)]:
             self._items.pop(key, None)
 
     def __len__(self) -> int:
@@ -83,8 +142,16 @@ class InMemoryPendingAuthorizationStore:
 
 
 class AsyncInMemoryPendingAuthorizationStore:
-    def __init__(self) -> None:
-        self._items: dict[str, AuthorizationRequest] = {}
+    def __init__(
+        self,
+        *,
+        encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
+    ) -> None:
+        self._sync = InMemoryPendingAuthorizationStore(
+            encryption_key=encryption_key, previous_keys=previous_keys, keyring=keyring
+        )
         self._lock: asyncio.Lock | None = None
 
     def _guard(self) -> asyncio.Lock:
@@ -94,20 +161,11 @@ class AsyncInMemoryPendingAuthorizationStore:
 
     async def put(self, request: AuthorizationRequest) -> None:
         async with self._guard():
-            self._purge()
-            if request.state in self._items:
-                raise StateError("authorization state collision")
-            self._items[request.state] = request
+            self._sync.put(request)
 
     async def consume(self, state: str) -> AuthorizationRequest | None:
         async with self._guard():
-            self._purge()
-            return self._items.pop(state, None)
-
-    def _purge(self) -> None:
-        now = utcnow()
-        for key in [k for k, v in self._items.items() if v.is_expired(now)]:
-            self._items.pop(key, None)
+            return self._sync.consume(state)
 
 
 class InMemoryReplayGuard:
@@ -217,31 +275,54 @@ def _session_matches(session: LocalSession, subject: str | None, sid: str | None
 
 
 class InMemorySessionStore:
-    def __init__(self, *, allow_in_memory_recovery: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        allow_in_memory_recovery: bool = False,
+        encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
+    ) -> None:
         self.supports_durable_refresh_recovery = allow_in_memory_recovery
-        self._sessions: dict[str, LocalSession] = {}
+        self._cipher = _memory_cipher(encryption_key, previous_keys=previous_keys, keyring=keyring)
+        self._sessions: dict[str, str] = {}
         self._rotations: dict[str, RotationRecord] = {}
         self._lock = threading.RLock()
+
+    def _encode(self, session: LocalSession) -> str:
+        return self._cipher.encrypt_text(
+            json.dumps(session.to_dict(), separators=(",", ":")),
+            aad=f"mem:sess:{session.id}",
+        )
+
+    def _decode(self, session_id: str, raw: str) -> LocalSession:
+        return LocalSession.from_dict(
+            json.loads(self._cipher.decrypt_text(raw, aad=f"mem:sess:{session_id}"))
+        )
 
     def create(self, session: LocalSession) -> None:
         with self._lock:
             self._purge()
             if session.id in self._sessions:
                 raise StateError("session id collision")
-            self._sessions[session.id] = session
+            self._sessions[session.id] = self._encode(session)
 
     def get(self, session_id: str) -> LocalSession | None:
         with self._lock:
             self._purge()
-            return self._sessions.get(session_id)
+            raw = self._sessions.get(session_id)
+            return self._decode(session_id, raw) if raw is not None else None
 
     def replace(self, session: LocalSession, *, expected_version: int) -> bool:
         with self._lock:
             self._purge()
-            current = self._sessions.get(session.id)
-            if current is None or current.version != expected_version:
+            raw = self._sessions.get(session.id)
+            if raw is None:
                 return False
-            self._sessions[session.id] = session
+            current = self._decode(session.id, raw)
+            if current.version != expected_version:
+                return False
+            self._sessions[session.id] = self._encode(session)
             return True
 
     def delete(self, session_id: str) -> None:
@@ -254,8 +335,8 @@ class InMemorySessionStore:
             self._purge()
             targets = [
                 key
-                for key, session in self._sessions.items()
-                if _session_matches(session, subject, sid)
+                for key, raw in self._sessions.items()
+                if _session_matches(self._decode(key, raw), subject, sid)
             ]
             for key in targets:
                 self._sessions.pop(key, None)
@@ -277,9 +358,10 @@ class InMemorySessionStore:
         with self._lock:
             self._purge()
             now = utcnow()
-            current = self._sessions.get(session_id)
-            if current is None:
+            raw = self._sessions.get(session_id)
+            if raw is None:
                 return RotationClaim(status="missing")
+            current = self._decode(session_id, raw)
             current_digest = (
                 refresh_token_digest(current.tokens.refresh_token)
                 if current.tokens.refresh_token
@@ -318,16 +400,17 @@ class InMemorySessionStore:
         with self._lock:
             now = utcnow()
             record = self._rotations.get(session_id)
-            current = self._sessions.get(session_id)
+            raw = self._sessions.get(session_id)
             if (
                 record is None
-                or current is None
+                or raw is None
                 or record.owner != owner
                 or record.completed
                 or record.lease_expires_at <= now
                 or record.old_refresh_digest != old_refresh_digest
             ):
                 return False
+            current = self._decode(session_id, raw)
             current_digest = (
                 refresh_token_digest(current.tokens.refresh_token)
                 if current.tokens.refresh_token
@@ -335,7 +418,7 @@ class InMemorySessionStore:
             )
             if current_digest != old_refresh_digest:
                 return False
-            self._sessions[session_id] = updated
+            self._sessions[session_id] = self._encode(updated)
             self._rotations[session_id] = replace(
                 record,
                 completed=True,
@@ -352,15 +435,29 @@ class InMemorySessionStore:
 
     def _purge(self) -> None:
         now = utcnow()
-        for k in [k for k, s in self._sessions.items() if s.is_expired(now)]:
+        for k in [
+            k for k, raw in list(self._sessions.items()) if self._decode(k, raw).is_expired(now)
+        ]:
             self._sessions.pop(k, None)
             self._rotations.pop(k, None)
 
 
 class AsyncInMemorySessionStore:
-    def __init__(self, *, allow_in_memory_recovery: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        allow_in_memory_recovery: bool = False,
+        encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
+    ) -> None:
         self.supports_durable_refresh_recovery = allow_in_memory_recovery
-        self._sync = InMemorySessionStore(allow_in_memory_recovery=allow_in_memory_recovery)
+        self._sync = InMemorySessionStore(
+            allow_in_memory_recovery=allow_in_memory_recovery,
+            encryption_key=encryption_key,
+            previous_keys=previous_keys,
+            keyring=keyring,
+        )
         self._lock: asyncio.Lock | None = None
 
     def _guard(self) -> asyncio.Lock:

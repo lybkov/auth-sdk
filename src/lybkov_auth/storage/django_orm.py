@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
@@ -14,7 +14,7 @@ from ..exceptions import StateConflictError, StateError
 from ..models.common import utcnow
 from ..models.registration import RegistrationState
 from ..models.session import AuthorizationRequest, LocalSession
-from .crypto import StorageCipher
+from .crypto import StorageCipher, StorageKeyRing
 from .interfaces import (
     RotationClaim,
     RotationRecord,
@@ -34,11 +34,15 @@ class DjangoORMStorage:
         using: str = "default",
         namespace: str = "default",
         encryption_key: SecretValue | bytes | None = None,
+        previous_keys: Sequence[SecretValue | bytes] = (),
+        keyring: StorageKeyRing | None = None,
     ) -> None:
         require_optional("django", "django")
         self.using = using
         self.namespace = namespace
-        self._cipher = StorageCipher(encryption_key)
+        self._cipher = StorageCipher(
+            encryption_key, keyring=keyring, previous_keys=previous_keys, require_key=True
+        )
 
     def _models(self) -> Any:
         from ..adapters.django import models as dj_models

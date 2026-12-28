@@ -6,6 +6,14 @@ from ._redis_client import (
     RedisUnavailableError,
     SyncRedisClient,
 )
+from .crypto import (
+    StorageCipher,
+    StorageKeyRing,
+    derive_storage_key,
+    generate_storage_key,
+    redact_secrets,
+    require_storage_key,
+)
 from .django_orm import DjangoORMStorage
 from .file import FileCredentialsStore, FileRegistrationStore, FileSessionStore
 from .interfaces import (
@@ -47,11 +55,14 @@ from .memory import (
 )
 from .migration import (
     CredentialsMigrationResult,
+    EncryptionMigrationResult,
     RedisMigrationResult,
     StorageMigrationResult,
+    async_migrate_storage_encryption,
     migrate_credentials_file,
     migrate_redis_sessions,
     migrate_storage,
+    migrate_storage_encryption,
 )
 from .postgresql import AsyncPostgreSQLStorage, PostgreSQLStorage
 from .redis import (
@@ -107,6 +118,7 @@ __all__ = [
     "DataDeletionStore",
     "DistributedLock",
     "DjangoORMStorage",
+    "EncryptionMigrationResult",
     "FileCredentialsStore",
     "FileRegistrationStore",
     "FileSessionStore",
@@ -136,11 +148,19 @@ __all__ = [
     "SQLAlchemyStorage",
     "SQLiteStorage",
     "SessionStore",
+    "StorageCipher",
+    "StorageKeyRing",
     "StorageMigrationResult",
     "SyncRedisClient",
+    "async_migrate_storage_encryption",
     "build_sqlalchemy_metadata",
+    "derive_storage_key",
+    "generate_storage_key",
     "migrate_credentials_file",
     "migrate_redis_sessions",
     "migrate_storage",
+    "migrate_storage_encryption",
+    "redact_secrets",
     "refresh_token_digest",
+    "require_storage_key",
 ]

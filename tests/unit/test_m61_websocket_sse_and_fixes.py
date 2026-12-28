@@ -52,7 +52,7 @@ def test_pre02_sqlalchemy_concurrent_save_and_begin_rotation(tmp_path) -> None:
     from sqlalchemy.orm import sessionmaker
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
-    st = SQLAlchemyStorage(factory, namespace="ns1")
+    st = SQLAlchemyStorage(factory, namespace="ns1", encryption_key=b"k" * 32)
     st.metadata.create_all(engine)
 
     st.save(RegistrationState(app_id="a1", client_id="c1"))
@@ -253,7 +253,7 @@ def test_pre01_and_pre03_django_orm_rotation_and_consume() -> None:
     _ensure_django_configured()
     call_command("migrate", "--run-syncdb", verbosity=0)
 
-    store = DjangoORMStorage(namespace="pre01-pre03")
+    store = DjangoORMStorage(namespace="pre01-pre03", encryption_key=b"k" * 32)
     now = utcnow()
 
     # PRE-03: OAuth PendingAuthorizationStore single-use consume
