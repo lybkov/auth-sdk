@@ -112,7 +112,8 @@ def test_owner_only_and_multi_user_modes_t40_t41_t42_t43() -> None:
         )
 
     with AuthClient(
-        make_config(access_mode="owner_only"), transport=RouterTransport(handler)
+        make_config(access_mode="owner_only", access_cache_enabled=False),
+        transport=RouterTransport(handler),
     ) as auth:
         with pytest.raises(PermissionDeniedError) as exc_info:
             auth.access.require("tok-1")

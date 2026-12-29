@@ -240,6 +240,7 @@ def test_fastapi_bff_login_routes_rbac_fail_closed_and_ws_f01_to_f20_b01_to_b10(
         assert client.get("/auth/data-deletion/status").json()["ready"] is True
 
         # F14 / F15 / B10: 403 and 429->503 preserve session
+        auth.core.access.invalidate_all()
         state["access"] = "403"
         assert client.get("/api/items").status_code == 403
         state["access"] = "429"

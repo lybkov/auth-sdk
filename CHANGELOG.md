@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.9 (2026-12-29) — AUTH_SESSION_01 / AUTH_SESSION_01.1
+
+- **Session Lifecycle (F01):** Removed the implicit 3600s cap (`DEFAULT_LOCAL_SESSION_TTL_SECONDS = 30 * 86400`); added `local_session_idle_ttl_seconds` and `LYBKOV_AUTH_LOCAL_SESSION_TTL_SECONDS` / `LYBKOV_AUTH_LOCAL_SESSION_IDLE_TTL_SECONDS` env support; implemented `_recompute_expiry()` bounded by `min(created_at + local_session_ttl_seconds, user.session_expires_at[, now + local_session_idle_ttl_seconds])`; synchronized `Set-Cookie` (session + CSRF) on refresh/expiry change in `FastAPIAuth`.
+- **Access Validation Optimization & Security (F02 / R02):** Added `_AccessDecisionCache` (LRU + TTL + single-flight + `cache_metrics()` + invalidation on logout, revoke, backchannel logout, rotation, and 401). **Disabled by default (`access_cache_enabled = False`)** to guarantee 0s cross-process revocation propagation; single-flight remains enabled by default; `WebSocketSSEGuard`/`AsyncWebSocketSSEGuard` always bypass cache (`use_cache=False`).
+
 ## 0.5.8 (2026-12-28)
 
 - **Mandatory Storage Encryption (SDK-02 F01):** Enforced 32-byte AEAD encryption keys (`require_storage_key`) across `PostgreSQLStorage`, `AsyncPostgreSQLStorage`, `SQLiteStorage`, `SQLAlchemyStorage`, `AsyncSQLAlchemyStorage`, and `DjangoORMStorage`; encrypted `InMemory*` stores at rest in RAM with ephemeral keys.

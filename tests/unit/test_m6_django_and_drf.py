@@ -256,6 +256,7 @@ def test_django_and_drf_adapters_and_orm_storage(keyring: KeyRing) -> None:
     assert c.get("/auth/registration/status").status_code == 200
 
     # DR12 / D16: 429 -> 503 Fail Closed
+    auth.access.invalidate_all()
     mode["access"] = "429"
     assert c.get("/dj/fbv").status_code == 503
     assert c.get("/drf/profile").status_code == 503

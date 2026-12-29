@@ -13,6 +13,7 @@ from ._version import __version__
 from .exceptions import ClientConfigurationError, ConfigurationError, RegistrationPendingError
 
 PRODUCTION_ISSUER = "https://auth.lybkov.ru"
+DEFAULT_LOCAL_SESSION_TTL_SECONDS = 30 * 86400
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SAME_SITE_VALUES = {"lax", "strict", "none"}
 _ACCESS_MODES = {"owner_only", "multi_user"}
@@ -111,6 +112,9 @@ class AuthConfig:
     access_operation_timeout: float = 8.0
     access_retries: int = 1
     access_retry_delay_seconds: float = 0.3
+    access_cache_enabled: bool = False
+    access_cache_ttl_seconds: float = 15.0
+    access_cache_max_entries: int = 1024
     proxy: str | None = None
     trust_proxy: bool = False
     verify_tls: bool = True
@@ -122,7 +126,8 @@ class AuthConfig:
     clock_skew_seconds: int = 60
     state_ttl_seconds: int = 300
     logout_token_max_age_seconds: int = 300
-    local_session_ttl_seconds: int = 3600
+    local_session_ttl_seconds: int = DEFAULT_LOCAL_SESSION_TTL_SECONDS
+    local_session_idle_ttl_seconds: int | None = None
     refresh_lock_ttl_seconds: float = 30.0
     refresh_lock_wait_seconds: float = 20.0
     refresh_lock_poll_seconds: float = 0.05
@@ -232,6 +237,10 @@ class AuthConfig:
             raise ConfigurationError("access_retries must be in [0, 5]")
         if not 0.0 <= self.access_retry_delay_seconds <= 10.0:
             raise ConfigurationError("access_retry_delay_seconds must be in [0.0, 10.0]")
+        if not 0.0 <= self.access_cache_ttl_seconds <= 60.0:
+            raise ConfigurationError("access_cache_ttl_seconds must be in [0.0, 60.0]")
+        if self.access_cache_max_entries < 1:
+            raise ConfigurationError("access_cache_max_entries must be >= 1")
 
         if self.diagnostics_interval < 30.0:
             raise ConfigurationError("diagnostics_interval must be >= 30.0 seconds")
@@ -248,6 +257,11 @@ class AuthConfig:
         ):
             if value <= 0:
                 raise ConfigurationError(f"{name} must be positive")
+        if (
+            self.local_session_idle_ttl_seconds is not None
+            and self.local_session_idle_ttl_seconds <= 0
+        ):
+            raise ConfigurationError("local_session_idle_ttl_seconds must be positive")
 
         if self.cookie_samesite not in _SAME_SITE_VALUES:
             raise ConfigurationError("cookie_samesite must be lax, strict, or none")
@@ -339,6 +353,9 @@ class AuthConfig:
         access_op_timeout_raw = optional("ACCESS_OPERATION_TIMEOUT")
         access_retries_raw = optional("ACCESS_RETRIES")
         access_retry_delay_raw = optional("ACCESS_RETRY_DELAY_SECONDS")
+        access_cache_enabled_raw = optional("ACCESS_CACHE_ENABLED")
+        access_cache_ttl_raw = optional("ACCESS_CACHE_TTL_SECONDS")
+        access_cache_max_raw = optional("ACCESS_CACHE_MAX_ENTRIES")
         diag_interval_raw = optional("DIAGNOSTICS_INTERVAL")
         client_type_raw = optional("CLIENT_TYPE") or "confidential"
         auth_method_raw = optional("TOKEN_ENDPOINT_AUTH_METHOD") or (
@@ -346,6 +363,8 @@ class AuthConfig:
         )
         access_mode_raw = optional("ACCESS_MODE") or "multi_user"
         samesite_raw = (optional("COOKIE_SAMESITE") or "lax").lower()
+        local_session_ttl_raw = optional("LOCAL_SESSION_TTL_SECONDS")
+        local_session_idle_ttl_raw = optional("LOCAL_SESSION_IDLE_TTL_SECONDS")
 
         storage_key = optional("STORAGE_ENCRYPTION_KEY")
         return cls(
@@ -376,10 +395,29 @@ class AuthConfig:
             access_retry_delay_seconds=(
                 float(access_retry_delay_raw) if access_retry_delay_raw else 0.3
             ),
+            access_cache_enabled=(
+                _bool(access_cache_enabled_raw) if access_cache_enabled_raw else False
+            ),
+            access_cache_ttl_seconds=(
+                float(access_cache_ttl_raw) if access_cache_ttl_raw else 15.0
+            ),
+            access_cache_max_entries=(
+                int(access_cache_max_raw) if access_cache_max_raw else 1024
+            ),
             proxy=optional("PROXY"),
             trust_proxy=_bool(optional("TRUST_PROXY") or "false"),
             verify_tls=_bool(verify_tls_raw) if verify_tls_raw else True,
             token_endpoint_auth_method=auth_method_raw,  # type: ignore[arg-type]
+            local_session_ttl_seconds=(
+                int(local_session_ttl_raw)
+                if local_session_ttl_raw is not None
+                else DEFAULT_LOCAL_SESSION_TTL_SECONDS
+            ),
+            local_session_idle_ttl_seconds=(
+                int(local_session_idle_ttl_raw)
+                if local_session_idle_ttl_raw is not None
+                else None
+            ),
             cookie_secure=_bool(cookie_secure_raw) if cookie_secure_raw else True,
             cookie_samesite=samesite_raw,  # type: ignore[arg-type]
         )

@@ -171,6 +171,7 @@ class FastAPIAuth:
         async def _auth_middleware(request: Any, call_next: Callable[[Any], Any]) -> Any:
             request.state.auth_user = None
             request.state.auth_session = None
+            request.state._auth_sync_cookies = None
             if protect_by_default:
                 path = request.url.path
                 is_public = (
@@ -189,7 +190,12 @@ class FastAPIAuth:
                             status_code=error_to_http_status(exc),
                             content=error_payload(exc),
                         )
-            return await call_next(request)
+            response = await call_next(request)
+            sync_cookies = getattr(request.state, "_auth_sync_cookies", None)
+            if sync_cookies:
+                for spec in sync_cookies:
+                    _set_cookie(response, spec)
+            return response
 
         if include_routes:
             router = APIRouter(prefix=clean_prefix, tags=["auth"])
@@ -391,6 +397,9 @@ class FastAPIAuth:
                 else request.method.upper() in _MUTATING_METHODS
             )
             csrf = request.headers.get(self.config.csrf_header_name)
+            existing = await self.core.sessions.get_session(sid)
+            initial_expires_at = existing.expires_at
+            initial_generation = existing.token_generation
             session, decision = await self.core.sessions.authenticate(
                 sid,
                 required_scopes=required_scopes,
@@ -399,6 +408,11 @@ class FastAPIAuth:
                 csrf_token=csrf,
                 verify_csrf=should_csrf,
             )
+            if (
+                session.expires_at != initial_expires_at
+                or session.token_generation != initial_generation
+            ):
+                request.state._auth_sync_cookies = self.core.sessions.cookies(session)
             request.state.auth_user = decision.user
             request.state.auth_session = session
             return session, decision

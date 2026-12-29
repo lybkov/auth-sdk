@@ -129,7 +129,7 @@ async def test_async_single_flight_deduplicates_concurrent_only_and_never_caches
         await asyncio.sleep(0.03)
         return httpx.Response(200, content=_ok_payload())
 
-    cfg = _make_config(access_retries=0)
+    cfg = _make_config(access_retries=0, access_cache_enabled=False)
     transport = AsyncTransport(cfg, transport=httpx.MockTransport(handler))
     validator = AsyncAccessValidator(cfg, transport)
     try:
@@ -158,7 +158,7 @@ def test_sync_single_flight_deduplicates_concurrent() -> None:
         time.sleep(0.03)
         return httpx.Response(200, content=_ok_payload())
 
-    cfg = _make_config(access_retries=0)
+    cfg = _make_config(access_retries=0, access_cache_enabled=False)
     transport = SyncTransport(cfg, transport=httpx.MockTransport(handler))
     validator = AccessValidator(cfg, transport)
     try:
@@ -187,7 +187,7 @@ async def test_transport_error_reason_classification(
     async def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connect failed") from exc_factory()  # type: ignore[operator]
 
-    cfg = _make_config(access_retries=0)
+    cfg = _make_config(access_retries=0, access_cache_enabled=False)
     transport = AsyncTransport(cfg, transport=httpx.MockTransport(handler))
     validator = AsyncAccessValidator(cfg, transport)
     try:
@@ -208,7 +208,7 @@ async def test_single_flight_high_concurrency_isolation_and_cancellation() -> No
         await asyncio.sleep(0.04)
         return httpx.Response(200, content=_ok_payload())
 
-    cfg = _make_config(access_retries=0)
+    cfg = _make_config(access_retries=0, access_cache_enabled=False)
     transport = AsyncTransport(cfg, transport=httpx.MockTransport(handler))
     validator = AsyncAccessValidator(cfg, transport)
     try:

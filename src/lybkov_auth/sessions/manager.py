@@ -45,6 +45,19 @@ def _new_id() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _invalidate_validator(
+    validator: object,
+    *,
+    token: str | None = None,
+    subject: str | None = None,
+    session_id: str | None = None,
+    issuer: str | None = None,
+) -> None:
+    fn = getattr(validator, "invalidate", None)
+    if callable(fn):
+        fn(token, subject=subject, session_id=session_id, issuer=issuer)
+
+
 def _absolute_expiry(config: AuthConfig, user: UserContext, now: datetime) -> datetime:
     if user.session_expires_at is None:
         raise AuthenticationError("Central session expiry is missing")
@@ -52,10 +65,29 @@ def _absolute_expiry(config: AuthConfig, user: UserContext, now: datetime) -> da
         raise AuthenticationError("Central session expiry must be timezone-aware")
     if user.session_expires_at <= now:
         raise SessionExpiredError("Central session already expired")
-    return min(
+    candidates = [
         now + timedelta(seconds=config.local_session_ttl_seconds),
         user.session_expires_at,
-    )
+    ]
+    if config.local_session_idle_ttl_seconds is not None:
+        candidates.append(now + timedelta(seconds=config.local_session_idle_ttl_seconds))
+    return min(candidates)
+
+
+def _recompute_expiry(
+    config: AuthConfig,
+    session: LocalSession,
+    user: UserContext,
+    now: datetime,
+) -> datetime:
+    """Recompute session expiry bounded by absolute TTL and central policy."""
+    absolute_cap = session.created_at + timedelta(seconds=config.local_session_ttl_seconds)
+    candidates = [absolute_cap]
+    if user.session_expires_at is not None:
+        candidates.append(user.session_expires_at)
+    if config.local_session_idle_ttl_seconds is not None:
+        candidates.append(now + timedelta(seconds=config.local_session_idle_ttl_seconds))
+    return min(candidates)
 
 
 def _build_session(
@@ -113,11 +145,16 @@ def _verify_csrf(session: LocalSession, presented: str | None) -> None:
         raise CSRFError("CSRF token missing or invalid")
 
 
-def _with_user(session: LocalSession, user: UserContext) -> LocalSession:
-    expires = session.expires_at
-    if user.session_expires_at is not None:
-        expires = min(expires, user.session_expires_at)
+def _with_user(
+    config: AuthConfig,
+    session: LocalSession,
+    user: UserContext,
+    *,
+    now: datetime | None = None,
+) -> LocalSession:
+    moment = now or utcnow()
     merged_user = user.with_profile(session.user)
+    expires = _recompute_expiry(config, session, merged_user, moment)
     return LocalSession(
         id=session.id,
         csrf_token=session.csrf_token,
@@ -130,7 +167,14 @@ def _with_user(session: LocalSession, user: UserContext) -> LocalSession:
     )
 
 
-def _with_tokens(config: AuthConfig, session: LocalSession, tokens: OAuthTokens) -> LocalSession:
+def _with_tokens(
+    config: AuthConfig,
+    session: LocalSession,
+    tokens: OAuthTokens,
+    *,
+    now: datetime | None = None,
+) -> LocalSession:
+    moment = now or utcnow()
     merged_tokens = OAuthTokens(
         access_token=tokens.access_token,
         token_type=tokens.token_type,
@@ -140,9 +184,7 @@ def _with_tokens(config: AuthConfig, session: LocalSession, tokens: OAuthTokens)
         id_token=tokens.id_token or session.tokens.id_token,
         obtained_at=tokens.obtained_at,
     )
-    expires = session.expires_at
-    if session.user.session_expires_at is not None:
-        expires = min(expires, session.user.session_expires_at)
+    expires = _recompute_expiry(config, session, session.user, moment)
     return LocalSession(
         id=session.id,
         csrf_token=session.csrf_token,
@@ -322,6 +364,12 @@ class SessionManager:
                     old_refresh_digest=old_digest,
                     updated=updated,
                 )
+                _invalidate_validator(
+                    self._validator,
+                    token=current.tokens.access_token,
+                    session_id=current.id,
+                    issuer=self.config.issuer,
+                )
                 if not ok:
                     latest = self._store.get(current.id)
                     if latest is not None and latest.version > current.version:
@@ -360,8 +408,15 @@ class SessionManager:
                 required_scopes=required_scopes,
                 required_permissions=required_permissions,
                 required_roles=required_roles,
+                session_id=session.id,
             )
         except AuthenticationError:
+            _invalidate_validator(
+                self._validator,
+                token=session.tokens.access_token,
+                session_id=session.id,
+                issuer=self.config.issuer,
+            )
             if refreshed or not session.tokens.refresh_token:
                 self._store.delete(session.id)
                 raise
@@ -372,14 +427,25 @@ class SessionManager:
                     required_scopes=required_scopes,
                     required_permissions=required_permissions,
                     required_roles=required_roles,
+                    session_id=session.id,
                 )
             except AuthenticationError:
+                _invalidate_validator(
+                    self._validator,
+                    token=session.tokens.access_token,
+                    session_id=session.id,
+                    issuer=self.config.issuer,
+                )
                 _log.warning("session.deleted reason=post_refresh_401")
                 self._store.delete(session.id)
                 raise
 
         assert decision.user is not None
-        updated = _with_user(session, decision.user)
+        updated = _with_user(self.config, session, decision.user)
+        if updated.is_expired():
+            self._store.delete(session.id)
+            _log.info("session.deleted reason=central_expired")
+            raise SessionExpiredError("Session expired")
         self._store.replace(updated, expected_version=session.version)
         if refreshed:
             _log.info(
@@ -392,6 +458,13 @@ class SessionManager:
     def logout_local(self, session_id: str) -> None:
         session = self._store.get(session_id)
         if session is not None:
+            _invalidate_validator(
+                self._validator,
+                token=session.tokens.access_token,
+                subject=session.user.subject,
+                session_id=session.id,
+                issuer=session.user.issuer or self.config.issuer,
+            )
             self._store.delete(session_id)
             _log.info("session.deleted reason=logout_local")
             if session.tokens.refresh_token:
@@ -409,6 +482,13 @@ class SessionManager:
         session = self._store.get(session_id)
         id_token_hint = session.tokens.id_token if session is not None else None
         if session is not None:
+            _invalidate_validator(
+                self._validator,
+                token=session.tokens.access_token,
+                subject=session.user.subject,
+                session_id=session.id,
+                issuer=session.user.issuer or self.config.issuer,
+            )
             self._store.delete(session_id)
             _log.info("session.deleted reason=logout_global")
         return self._oauth.build_logout_url(
@@ -418,6 +498,12 @@ class SessionManager:
         )
 
     def revoke_matching(self, subject: str | None, sid: str | None) -> int:
+        _invalidate_validator(
+            self._validator,
+            subject=subject,
+            session_id=sid,
+            issuer=self.config.issuer,
+        )
         count = self._store.revoke_matching(subject, sid)
         _log.info("session.deleted reason=revoke_matching count=%s", count)
         return count
@@ -594,6 +680,12 @@ class AsyncSessionManager:
                     old_refresh_digest=old_digest,
                     updated=updated,
                 )
+                _invalidate_validator(
+                    self._validator,
+                    token=current.tokens.access_token,
+                    session_id=current.id,
+                    issuer=self.config.issuer,
+                )
                 if not ok:
                     latest = await self._store.get(current.id)
                     if latest is not None and latest.version > current.version:
@@ -631,8 +723,15 @@ class AsyncSessionManager:
                 required_scopes=required_scopes,
                 required_permissions=required_permissions,
                 required_roles=required_roles,
+                session_id=session.id,
             )
         except AuthenticationError:
+            _invalidate_validator(
+                self._validator,
+                token=session.tokens.access_token,
+                session_id=session.id,
+                issuer=self.config.issuer,
+            )
             if refreshed or not session.tokens.refresh_token:
                 await self._store.delete(session.id)
                 raise
@@ -643,14 +742,25 @@ class AsyncSessionManager:
                     required_scopes=required_scopes,
                     required_permissions=required_permissions,
                     required_roles=required_roles,
+                    session_id=session.id,
                 )
             except AuthenticationError:
+                _invalidate_validator(
+                    self._validator,
+                    token=session.tokens.access_token,
+                    session_id=session.id,
+                    issuer=self.config.issuer,
+                )
                 _log.warning("session.deleted reason=post_refresh_401")
                 await self._store.delete(session.id)
                 raise
 
         assert decision.user is not None
-        updated = _with_user(session, decision.user)
+        updated = _with_user(self.config, session, decision.user)
+        if updated.is_expired():
+            await self._store.delete(session.id)
+            _log.info("session.deleted reason=central_expired")
+            raise SessionExpiredError("Session expired")
         await self._store.replace(updated, expected_version=session.version)
         if refreshed:
             _log.info(
@@ -663,6 +773,13 @@ class AsyncSessionManager:
     async def logout_local(self, session_id: str) -> None:
         session = await self._store.get(session_id)
         if session is not None:
+            _invalidate_validator(
+                self._validator,
+                token=session.tokens.access_token,
+                subject=session.user.subject,
+                session_id=session.id,
+                issuer=session.user.issuer or self.config.issuer,
+            )
             await self._store.delete(session_id)
             _log.info("session.deleted reason=logout_local")
             if session.tokens.refresh_token:
@@ -680,6 +797,13 @@ class AsyncSessionManager:
         session = await self._store.get(session_id)
         id_token_hint = session.tokens.id_token if session is not None else None
         if session is not None:
+            _invalidate_validator(
+                self._validator,
+                token=session.tokens.access_token,
+                subject=session.user.subject,
+                session_id=session.id,
+                issuer=session.user.issuer or self.config.issuer,
+            )
             await self._store.delete(session_id)
             _log.info("session.deleted reason=logout_global")
         return await self._oauth.build_logout_url(
@@ -689,6 +813,12 @@ class AsyncSessionManager:
         )
 
     async def revoke_matching(self, subject: str | None, sid: str | None) -> int:
+        _invalidate_validator(
+            self._validator,
+            subject=subject,
+            session_id=sid,
+            issuer=self.config.issuer,
+        )
         count = await self._store.revoke_matching(subject, sid)
         _log.info("session.deleted reason=revoke_matching count=%s", count)
         return count

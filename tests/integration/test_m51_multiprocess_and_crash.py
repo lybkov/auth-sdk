@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import multiprocessing
 import os
 import time
@@ -23,6 +24,9 @@ from lybkov_auth.models.common import utcnow
 from lybkov_auth.storage import RedisUnavailableError, refresh_token_digest
 
 REAL_REDIS_URL = os.getenv("LYBKOV_TEST_REDIS_URL", "")
+_TEST_STORAGE_KEY = SecretValue(
+    base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode()
+)
 
 
 def _mp_lock_worker(redis_url: str, namespace: str, key: str, owner: str, q: Any) -> None:
@@ -30,6 +34,7 @@ def _mp_lock_worker(redis_url: str, namespace: str, key: str, owner: str, q: Any
         issuer="https://auth.example.test",
         client_id="mp-client",
         client_secret=SecretValue("mp-secret-0123456789abcdef0123456789"),
+        storage_encryption_key=_TEST_STORAGE_KEY,
     )
     lock = RedisDistributedLock(redis_url, config=cfg, namespace=namespace)
     try:
@@ -44,8 +49,14 @@ def _mp_crash_holder(redis_url: str, namespace: str, session_id: str, old_digest
         issuer="https://auth.example.test",
         client_id="mp-client",
         client_secret=SecretValue("mp-secret-0123456789abcdef0123456789"),
+        storage_encryption_key=_TEST_STORAGE_KEY,
     )
-    store = RedisSessionStore(redis_url, config=cfg, namespace=namespace)
+    store = RedisSessionStore(
+        redis_url,
+        config=cfg,
+        encryption_key=_TEST_STORAGE_KEY,
+        namespace=namespace,
+    )
     store.begin_rotation(
         session_id,
         owner="crashed-worker",
@@ -69,8 +80,14 @@ def test_r21_to_r25_multiprocess_redis_locks_fencing_and_crash() -> None:
         issuer="https://auth.example.test",
         client_id="mp-client",
         client_secret=SecretValue("mp-secret-0123456789abcdef0123456789"),
+        storage_encryption_key=_TEST_STORAGE_KEY,
     )
-    store = RedisSessionStore(REAL_REDIS_URL, config=cfg, namespace=ns)
+    store = RedisSessionStore(
+        REAL_REDIS_URL,
+        config=cfg,
+        encryption_key=_TEST_STORAGE_KEY,
+        namespace=ns,
+    )
     lock = RedisDistributedLock(REAL_REDIS_URL, config=cfg, namespace=ns)
 
     try:
@@ -186,7 +203,12 @@ def test_r21_to_r25_multiprocess_redis_locks_fencing_and_crash() -> None:
         assert store.replace(stale_updated, expected_version=1) is False
 
         # 3. Redis unavailability fails closed with RedisUnavailableError
-        bad_store = RedisSessionStore("redis://127.0.0.1:19999/0", config=cfg, socket_timeout=0.3)
+        bad_store = RedisSessionStore(
+            "redis://127.0.0.1:19999/0",
+            config=cfg,
+            encryption_key=_TEST_STORAGE_KEY,
+            socket_timeout=0.3,
+        )
         with pytest.raises(RedisUnavailableError):
             bad_store.get("any")
         bad_store.close()

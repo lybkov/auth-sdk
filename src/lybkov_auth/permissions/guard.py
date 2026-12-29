@@ -41,6 +41,7 @@ class WebSocketSSEGuard:
             required_scopes=required_scopes,
             required_permissions=required_permissions,
             required_roles=required_roles,
+            use_cache=False,
         )
 
     def check_active(
@@ -107,6 +108,7 @@ class AsyncWebSocketSSEGuard:
             required_scopes=required_scopes,
             required_permissions=required_permissions,
             required_roles=required_roles,
+            use_cache=False,
         )
 
     async def check_active(
