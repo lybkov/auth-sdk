@@ -131,8 +131,10 @@ class AsyncAuthClient:
         )
         self.access = AsyncAccessValidator(effective, self._transport)
         self.ws_guard = AsyncWebSocketSSEGuard(self.access)
-        self.sessions = AsyncSessionManager(effective, self._session_store, self.access, self.oauth)
         self.profile = AsyncProfileService(effective, self._transport, self.discovery)
+        self.sessions = AsyncSessionManager(
+            effective, self._session_store, self.access, self.oauth, profile=self.profile
+        )
         self.data_deletion = AsyncDataDeletionService(
             effective, self._transport, self.discovery, self._data_deletion_store
         )

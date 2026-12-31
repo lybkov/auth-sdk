@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import xml.etree.ElementTree as ET
 from contextlib import suppress
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -56,6 +58,73 @@ def _parse_userinfo_response(response: httpx.Response, *, issuer: str) -> UserCo
         raise ResponseValidationError(str(exc), correlation_id=corr_id) from None
 
 
+_FORBIDDEN_SVG_TAGS = frozenset(
+    {
+        "script",
+        "foreignobject",
+        "iframe",
+        "frame",
+        "frameset",
+        "object",
+        "embed",
+        "applet",
+        "link",
+        "meta",
+        "base",
+        "handler",
+        "animate",
+        "animatetransform",
+        "animatemotion",
+        "set",
+    }
+)
+_URL_ATTRS = frozenset({"href", "src", "action", "formaction"})
+_UNSAFE_CSS_RE = re.compile(r"(?:url\s*\(|expression\s*\(|@import|javascript\s*:)", re.IGNORECASE)
+
+
+def _validate_safe_svg(content: bytes, *, corr_id: str | None = None) -> bytes:
+    """Validate that an SVG avatar contains no scripts, active content, or external links."""
+    if not content.strip():
+        raise ResponseValidationError("Empty SVG avatar content", correlation_id=corr_id)
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ResponseValidationError("Invalid SVG encoding", correlation_id=corr_id) from exc
+    lowered = text.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        raise ResponseValidationError("Unsafe SVG declarations", correlation_id=corr_id)
+    try:
+        root = ET.fromstring(text)  # noqa: S314 - DOCTYPE/ENTITY rejected above
+    except ET.ParseError as exc:
+        raise ResponseValidationError(
+            "Malformed SVG avatar content", correlation_id=corr_id
+        ) from exc
+    if root.tag.rsplit("}", 1)[-1].lower() != "svg":
+        raise ResponseValidationError("Invalid SVG root element", correlation_id=corr_id)
+
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1].lower() if isinstance(elem.tag, str) else ""
+        if not tag or tag in _FORBIDDEN_SVG_TAGS:
+            raise ResponseValidationError(
+                f"Forbidden SVG element: {tag or 'unknown'}", correlation_id=corr_id
+            )
+        for attr_name, attr_val in elem.attrib.items():
+            attr = attr_name.rsplit("}", 1)[-1].lower()
+            val = attr_val.strip()
+            val_compact = re.sub(r"[\s\x00-\x1f]+", "", val).lower()
+            if attr.startswith("on"):
+                raise ResponseValidationError("Forbidden SVG event handler", correlation_id=corr_id)
+            if "javascript:" in val_compact or "vbscript:" in val_compact:
+                raise ResponseValidationError("Forbidden SVG script URI", correlation_id=corr_id)
+            if attr in _URL_ATTRS and val and not val.startswith("#"):
+                raise ResponseValidationError(
+                    "Forbidden external SVG reference", correlation_id=corr_id
+                )
+            if attr == "style" and _UNSAFE_CSS_RE.search(val):
+                raise ResponseValidationError("Forbidden SVG style content", correlation_id=corr_id)
+    return content
+
+
 def _parse_picture_response(response: httpx.Response) -> ProfilePicture:
     corr_id = extract_correlation_id(response)
     if response.status_code != 200:
@@ -64,13 +133,18 @@ def _parse_picture_response(response: httpx.Response) -> ProfilePicture:
             payload = response.json()
         raise error_from_status(response.status_code, payload, correlation_id=corr_id)
     content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-    if content_type not in {"image/webp", "image/png", "image/jpeg"}:
+    if content_type not in {"image/webp", "image/png", "image/jpeg", "image/svg+xml"}:
         raise ResponseValidationError(
             "Unexpected avatar Content-Type",
             correlation_id=corr_id,
         )
+    content = (
+        _validate_safe_svg(response.content, corr_id=corr_id)
+        if content_type == "image/svg+xml"
+        else response.content
+    )
     return ProfilePicture(
-        content=response.content,
+        content=content,
         content_type=content_type,
         cache_control="no-store",
     )

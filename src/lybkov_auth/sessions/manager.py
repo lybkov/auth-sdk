@@ -8,10 +8,14 @@ import logging
 import secrets
 import time
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
+
+import httpx
 
 from ..config import AuthConfig
 from ..exceptions import (
     AuthenticationError,
+    AuthError,
     AuthUnavailableError,
     ClientConfigurationError,
     CSRFError,
@@ -36,6 +40,9 @@ from .recovery import (
     retry_delay_seconds,
     store_supports_refresh_recovery,
 )
+
+if TYPE_CHECKING:
+    from ..profile.client import AsyncProfileService, ProfileService
 
 ACCESS_REFRESH_SKEW_SECONDS = 5.0
 _log = logging.getLogger("lybkov_auth.sessions")
@@ -206,11 +213,14 @@ class SessionManager:
         store: SessionStore,
         validator: AccessValidator,
         oauth: OAuthClient,
+        *,
+        profile: ProfileService | None = None,
     ) -> None:
         self.config = config
         self._store = store
         self._validator = validator
         self._oauth = oauth
+        self._profile = profile
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
@@ -229,6 +239,13 @@ class SessionManager:
                 if resolved_user is not None
                 else decision.user
             )
+        if self._profile is not None and resolved_user.picture is None:
+            try:
+                profile_user = self._profile.get_profile(tokens.access_token)
+                if resolved_user.issuer is None or profile_user.issuer == resolved_user.issuer:
+                    resolved_user = resolved_user.with_profile(profile_user)
+            except (AuthError, httpx.HTTPError, OSError) as exc:
+                _log.warning("session.profile_fetch_failed error=%s", type(exc).__name__)
         session = _build_session(self.config, tokens, resolved_user)
         self._store.create(session)
         _log.info(
@@ -236,6 +253,33 @@ class SessionManager:
             session.expires_at.isoformat(),
         )
         return session
+
+    def update_user(self, session_id: str, user: UserContext) -> LocalSession | None:
+        """Persist fresh profile attributes (e.g. picture) into an existing session."""
+        session = self._store.get(session_id)
+        if session is None or session.is_expired():
+            return None
+        merged = (
+            session.user.with_profile(user)
+            if session.user.issuer is None or user.issuer == session.user.issuer
+            else user
+        )
+        expires = _recompute_expiry(self.config, session, merged, utcnow())
+        updated = LocalSession(
+            id=session.id,
+            csrf_token=session.csrf_token,
+            user=merged,
+            tokens=session.tokens,
+            created_at=session.created_at,
+            expires_at=expires,
+            version=session.version + 1,
+            token_generation=session.token_generation,
+        )
+        try:
+            self._store.replace(updated, expected_version=session.version)
+        except (SessionNotFoundError, SessionRotationConflictError):
+            return self._store.get(session_id)
+        return updated
 
     def get_session(self, session_id: str) -> LocalSession:
         session = self._store.get(session_id)
@@ -518,11 +562,14 @@ class AsyncSessionManager:
         store: AsyncSessionStore,
         validator: AsyncAccessValidator,
         oauth: AsyncOAuthClient,
+        *,
+        profile: AsyncProfileService | None = None,
     ) -> None:
         self.config = config
         self._store = store
         self._validator = validator
         self._oauth = oauth
+        self._profile = profile
 
     def update_config(self, config: AuthConfig) -> None:
         self.config = config
@@ -541,6 +588,13 @@ class AsyncSessionManager:
                 if resolved_user is not None
                 else decision.user
             )
+        if self._profile is not None and resolved_user.picture is None:
+            try:
+                profile_user = await self._profile.get_profile(tokens.access_token)
+                if resolved_user.issuer is None or profile_user.issuer == resolved_user.issuer:
+                    resolved_user = resolved_user.with_profile(profile_user)
+            except (AuthError, httpx.HTTPError, OSError) as exc:
+                _log.warning("session.profile_fetch_failed error=%s", type(exc).__name__)
         session = _build_session(self.config, tokens, resolved_user)
         await self._store.create(session)
         _log.info(
@@ -548,6 +602,33 @@ class AsyncSessionManager:
             session.expires_at.isoformat(),
         )
         return session
+
+    async def update_user(self, session_id: str, user: UserContext) -> LocalSession | None:
+        """Persist fresh profile attributes (e.g. picture) into an existing session."""
+        session = await self._store.get(session_id)
+        if session is None or session.is_expired():
+            return None
+        merged = (
+            session.user.with_profile(user)
+            if session.user.issuer is None or user.issuer == session.user.issuer
+            else user
+        )
+        expires = _recompute_expiry(self.config, session, merged, utcnow())
+        updated = LocalSession(
+            id=session.id,
+            csrf_token=session.csrf_token,
+            user=merged,
+            tokens=session.tokens,
+            created_at=session.created_at,
+            expires_at=expires,
+            version=session.version + 1,
+            token_generation=session.token_generation,
+        )
+        try:
+            await self._store.replace(updated, expected_version=session.version)
+        except (SessionNotFoundError, SessionRotationConflictError):
+            return await self._store.get(session_id)
+        return updated
 
     async def get_session(self, session_id: str) -> LocalSession:
         session = await self._store.get(session_id)

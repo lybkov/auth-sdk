@@ -119,8 +119,10 @@ class AuthClient:
         )
         self.access = AccessValidator(effective, self._transport)
         self.ws_guard = WebSocketSSEGuard(self.access)
-        self.sessions = SessionManager(effective, self._session_store, self.access, self.oauth)
         self.profile = ProfileService(effective, self._transport, self.discovery)
+        self.sessions = SessionManager(
+            effective, self._session_store, self.access, self.oauth, profile=self.profile
+        )
         self.data_deletion = DataDeletionService(
             effective, self._transport, self.discovery, self._data_deletion_store
         )
