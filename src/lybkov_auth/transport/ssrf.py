@@ -225,6 +225,63 @@ async def async_resolve_and_validate_host(
     return _extract_validated_ips(infos, host=host, allow_private=allow_private, context=context)
 
 
+_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+def validate_proxy_url(
+    url: str,
+    *,
+    issuer: str,
+    allow_private_network: bool = False,
+    allowed_local_hosts: tuple[str, ...] = (),
+    resolve_dns: bool = False,
+    context: str = "Proxy",
+) -> str:
+    """Validate proxy URL (http, https, socks5, socks5h) against SSRF and unsafe components."""
+    candidate = url.strip()
+    if any(ch in candidate for ch in ("\r", "\n", "\x00")):
+        raise ResponseValidationError(f"{context} contains unsafe control characters")
+    parsed = urlsplit(candidate)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in _PROXY_SCHEMES or not host:
+        raise ResponseValidationError(
+            f"{context} must use http, https, socks5, or socks5h with a valid host"
+        )
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ResponseValidationError(f"{context} contains unsafe URL components")
+
+    local_context = (
+        allow_private_network
+        or (is_local_url(issuer) and host in {"localhost", "127.0.0.1", "::1"})
+        or (host in {h.lower() for h in allowed_local_hosts})
+    )
+    if not local_context:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if is_blocked_ip(host):
+                raise ResponseValidationError(f"{context} resolves to a blocked IP range")
+
+        if resolve_dns:
+            default_port = (
+                1080 if scheme.startswith("socks") else (443 if scheme == "https" else 80)
+            )
+            port = parsed.port or default_port
+            resolve_and_validate_host(
+                host,
+                port,
+                issuer=issuer,
+                allow_private_network=allow_private_network,
+                allowed_local_hosts=allowed_local_hosts,
+                context=context,
+            )
+
+    return candidate
+
+
 def validate_outbound_url(
     url: str,
     *,

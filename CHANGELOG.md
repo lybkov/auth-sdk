@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.11 (2027-01-01) — AGY_M02_LIBRARY_UPGRADE (GAP-01)
+
+- **SOCKS5 / SOCKS5H Proxy Support:** Added full support for `socks5://` and `socks5h://` (with optional `user:pass` authentication and remote DNS resolution for `socks5h://`) in `AuthConfig.proxy`, `PinnedSyncTransport`, and `PinnedAsyncTransport` via `httpcore.SOCKSProxy` / `httpcore.AsyncSOCKSProxy` (`httpx[socks]>=0.28,<1`).
+- **SSRF & Credential Safety:** Added `validate_proxy_url()` in `lybkov_auth.transport.ssrf`, enforced `trust_proxy=True` before proxy DNS resolution, marked `AuthConfig.proxy` as `repr=False`, and classified `httpx.ProxyError` as `AuthUnavailableError(reason="proxy_error")` without leaking proxy credentials or falling back to direct connections.
+
 ## 0.5.9 (2026-12-29) — AUTH_SESSION_01 / AUTH_SESSION_01.1
 
 - **Session Lifecycle (F01):** Removed the implicit 3600s cap (`DEFAULT_LOCAL_SESSION_TTL_SECONDS = 30 * 86400`); added `local_session_idle_ttl_seconds` and `LYBKOV_AUTH_LOCAL_SESSION_TTL_SECONDS` / `LYBKOV_AUTH_LOCAL_SESSION_IDLE_TTL_SECONDS` env support; implemented `_recompute_expiry()` bounded by `min(created_at + local_session_ttl_seconds, user.session_expires_at[, now + local_session_idle_ttl_seconds])`; synchronized `Set-Cookie` (session + CSRF) on refresh/expiry change in `FastAPIAuth`.

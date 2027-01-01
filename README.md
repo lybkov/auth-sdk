@@ -78,5 +78,22 @@ Refresh Recovery prevents token family loss if an application crashes or loses t
 - **Errors:** Transient `AuthUnavailableError` / `RateLimitError` preserve pending recovery operations with bounded exponential backoff + jitter; terminal `OAuthFlowError` / `SessionExpiredError` clean up the revoked local session.
 
 Для файлового хранилища credentials задайте независимый ключ через
+
+## 8. Proxy Configuration (`HTTP`, `HTTPS`, `SOCKS5`, `SOCKS5H`)
+
+`AuthConfig` supports outbound routing through `http://`, `https://`, `socks5://`, and `socks5h://` proxies (with optional `user:pass` authentication). Because an outbound proxy delegates target DNS resolution, you must explicitly set `trust_proxy=True`:
+
+```python
+config = AuthConfig(
+    issuer="https://auth.lybkov.ru",
+    proxy="socks5h://user:pass@proxy.internal:1080",
+    trust_proxy=True,
+    # ...
+)
+```
+
+- **`socks5://`**: resolves target hostnames locally before connecting to the SOCKS5 proxy.
+- **`socks5h://`**: delegates target DNS resolution to the SOCKS5 proxy (`ATYP=0x03`).
+- **Fail-closed:** On proxy authentication or connection errors, `AuthUnavailableError(reason="proxy_error")` is raised without falling back to a direct connection and without exposing proxy credentials in logs or exceptions.
 `LYBKOV_AUTH_STORAGE_ENCRYPTION_KEY`. Для существующих файлов credentials
 и сессий выполните [миграцию формата](docs/MIGRATION.md).

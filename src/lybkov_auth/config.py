@@ -56,6 +56,9 @@ def _bool(value: str) -> bool:
     raise ConfigurationError(f"invalid boolean value: {value!r}")
 
 
+_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+
+
 def _validate_http_url(value: str, name: str, *, allow_fragment: bool = False) -> str:
     candidate = value.strip()
     parsed = urlsplit(candidate)
@@ -65,6 +68,27 @@ def _validate_http_url(value: str, name: str, *, allow_fragment: bool = False) -
         raise ConfigurationError(f"{name} must not contain credentials")
     if not allow_fragment and parsed.fragment:
         raise ConfigurationError(f"{name} must not contain a fragment")
+    return candidate
+
+
+def _validate_proxy_url(value: str, name: str) -> str:
+    candidate = value.strip()
+    if any(ch in candidate for ch in ("\r", "\n", "\x00")):
+        raise ConfigurationError(f"{name} contains invalid control characters")
+    parsed = urlsplit(candidate)
+    scheme = parsed.scheme.lower()
+    if scheme not in _PROXY_SCHEMES or not parsed.hostname:
+        raise ConfigurationError(
+            f"{name} must use http, https, socks5, or socks5h with a valid host"
+        )
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ConfigurationError(f"{name} must not contain path, query, or fragment")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigurationError(f"{name} port must be between 1 and 65535")
     return candidate
 
 
@@ -115,7 +139,7 @@ class AuthConfig:
     access_cache_enabled: bool = False
     access_cache_ttl_seconds: float = 15.0
     access_cache_max_entries: int = 1024
-    proxy: str | None = None
+    proxy: str | None = field(default=None, repr=False)
     trust_proxy: bool = False
     verify_tls: bool = True
     token_endpoint_auth_method: Literal["client_secret_basic", "client_secret_post", "none"] = (
@@ -282,7 +306,7 @@ class AuthConfig:
             raise ConfigurationError("allow_private_network is only permitted for local issuers")
 
         if self.proxy is not None:
-            _validate_http_url(self.proxy, "proxy")
+            _validate_proxy_url(self.proxy, "proxy")
         if self.access_validation_url is not None:
             _validate_http_url(self.access_validation_url, "access_validation_url")
 

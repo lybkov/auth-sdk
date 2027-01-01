@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpcore
 import httpx
@@ -86,6 +87,23 @@ def _to_httpcore_request(request: httpx.Request, *, async_mode: bool) -> httpcor
     )
 
 
+def _split_proxy_url(proxy: str) -> tuple[str, str, tuple[bytes, bytes] | None]:
+    parsed = urlsplit(proxy.strip())
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    clean_url = urlunsplit((scheme, netloc, "", "", ""))
+    auth: tuple[bytes, bytes] | None = None
+    if parsed.username is not None or parsed.password is not None:
+        auth = (
+            unquote(parsed.username or "").encode("utf-8"),
+            unquote(parsed.password or "").encode("utf-8"),
+        )
+    return scheme, clean_url, auth
+
+
 class PinnedSyncTransport(httpx.BaseTransport):
     """Sync httpx transport using public httpcore.ConnectionPool with SSRFPinnedSyncBackend."""
 
@@ -105,11 +123,23 @@ class PinnedSyncTransport(httpx.BaseTransport):
             allowed_local_hosts=allowed_local_hosts,
         )
         if proxy is not None:
-            self._pool: httpcore.ConnectionPool | httpcore.HTTPProxy = httpcore.HTTPProxy(
-                proxy_url=proxy,
-                ssl_context=ssl_context,
-                network_backend=backend,
-            )
+            scheme, clean_proxy, proxy_auth = _split_proxy_url(proxy)
+            if scheme in {"socks5", "socks5h"}:
+                self._pool: httpcore.ConnectionPool | httpcore.HTTPProxy | httpcore.SOCKSProxy = (
+                    httpcore.SOCKSProxy(
+                        proxy_url=clean_proxy,
+                        proxy_auth=proxy_auth,
+                        ssl_context=ssl_context,
+                        network_backend=backend,
+                    )
+                )
+            else:
+                self._pool = httpcore.HTTPProxy(
+                    proxy_url=clean_proxy,
+                    proxy_auth=proxy_auth,
+                    ssl_context=ssl_context,
+                    network_backend=backend,
+                )
         else:
             self._pool = httpcore.ConnectionPool(
                 ssl_context=ssl_context,
@@ -150,13 +180,25 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
             allowed_local_hosts=allowed_local_hosts,
         )
         if proxy is not None:
-            self._pool: httpcore.AsyncConnectionPool | httpcore.AsyncHTTPProxy = (
-                httpcore.AsyncHTTPProxy(
-                    proxy_url=proxy,
+            scheme, clean_proxy, proxy_auth = _split_proxy_url(proxy)
+            if scheme in {"socks5", "socks5h"}:
+                self._pool: (
+                    httpcore.AsyncConnectionPool
+                    | httpcore.AsyncHTTPProxy
+                    | httpcore.AsyncSOCKSProxy
+                ) = httpcore.AsyncSOCKSProxy(
+                    proxy_url=clean_proxy,
+                    proxy_auth=proxy_auth,
                     ssl_context=ssl_context,
                     network_backend=backend,
                 )
-            )
+            else:
+                self._pool = httpcore.AsyncHTTPProxy(
+                    proxy_url=clean_proxy,
+                    proxy_auth=proxy_auth,
+                    ssl_context=ssl_context,
+                    network_backend=backend,
+                )
         else:
             self._pool = httpcore.AsyncConnectionPool(
                 ssl_context=ssl_context,

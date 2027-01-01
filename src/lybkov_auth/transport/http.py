@@ -21,6 +21,7 @@ from .ssrf import (
     reset_request_deadline,
     set_request_deadline,
     validate_outbound_url,
+    validate_proxy_url,
 )
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
@@ -50,6 +51,8 @@ def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
+        if isinstance(cur, httpx.ProxyError):
+            return ("proxy_error", "proxy connection failed")
         if isinstance(cur, ssl.SSLError):
             return ("tls_error", "TLS handshake failed")
         if isinstance(cur, socket.gaierror):
@@ -120,7 +123,12 @@ class SyncTransport:
         self._custom_transport = transport is not None
         if transport is None:
             if config.proxy is not None:
-                validate_outbound_url(
+                if not config.trust_proxy:
+                    raise ConfigurationError(
+                        "Proxy delegates target DNS resolution and cannot guarantee SDK SSRF "
+                        "pinning; set trust_proxy=True only for explicitly trusted proxies"
+                    )
+                validate_proxy_url(
                     config.proxy,
                     issuer=config.issuer,
                     allow_private_network=config.allow_private_network,
@@ -128,11 +136,6 @@ class SyncTransport:
                     resolve_dns=True,
                     context="Proxy",
                 )
-                if not config.trust_proxy:
-                    raise ConfigurationError(
-                        "HTTP proxy delegates target DNS resolution and cannot guarantee SDK SSRF "
-                        "pinning; set trust_proxy=True only for explicitly trusted proxies"
-                    )
             effective_transport: httpx.BaseTransport = PinnedSyncTransport(
                 issuer=config.issuer,
                 allow_private_network=config.allow_private_network,
@@ -302,7 +305,7 @@ class AsyncTransport:
         self._custom_transport = transport is not None
         if transport is None:
             if config.proxy is not None:
-                validate_outbound_url(
+                validate_proxy_url(
                     config.proxy,
                     issuer=config.issuer,
                     allow_private_network=config.allow_private_network,
